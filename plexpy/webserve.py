@@ -262,7 +262,7 @@ class WebInterface(object):
                      ]
             ```
         """
-        all_servers = not (all_servers == 'false')
+        all_servers = helpers.bool_true(all_servers)
 
         plex_tv = plextv.PlexTV()
         servers_list = plex_tv.discover(all_servers=all_servers)
