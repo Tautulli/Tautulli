@@ -95,6 +95,27 @@ _parsed_log_cache = {}
 _ACTIVITY_CACHE_TTL = 2  # seconds
 _activity_cache = {}
 
+# Leave at least half of the HTTP workers available for non-artwork requests.
+# A one-worker server cannot safely wait for an uncached remote image.
+_image_fetch_lock = threading.Lock()
+_image_fetches = 0
+
+
+def _admit_image_fetch():
+    global _image_fetches
+    with _image_fetch_lock:
+        limit = max(0, int(cherrypy.server.thread_pool) // 2)
+        if _image_fetches >= limit:
+            return False
+        _image_fetches += 1
+        return True
+
+
+def _release_image_fetch():
+    global _image_fetches
+    with _image_fetch_lock:
+        _image_fetches -= 1
+
 
 def get_current_activity_cached():
     cache_key = get_session_user_id()
@@ -5055,18 +5076,33 @@ class WebInterface(object):
 
         except NotFound:
             # the image does not exist, download it from pms
+            if not _admit_image_fetch():
+                cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+                if fallback in common.DEFAULT_IMAGES:
+                    fp = os.path.join(plexpy.PROG_DIR, 'data', common.DEFAULT_IMAGES[fallback])
+                    return serve_file(path=fp, content_type='image/png')
+                if isinstance(fallback, str) and fallback.startswith('interfaces/default/images'):
+                    try:
+                        return self.real_pms_image_proxy(img=fallback)
+                    finally:
+                        cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+                return
+
             try:
-                pms_connect = pmsconnect.PmsConnect()
-                pms_connect.request_handler._silent = True
-                result = pms_connect.get_image(img=img,
-                                               width=width,
-                                               height=height,
-                                               opacity=opacity,
-                                               background=background,
-                                               blur=blur,
-                                               img_format=img_format,
-                                               clip=clip,
-                                               refresh=refresh)
+                try:
+                    pms_connect = pmsconnect.PmsConnect()
+                    pms_connect.request_handler._silent = True
+                    result = pms_connect.get_image(img=img,
+                                                   width=width,
+                                                   height=height,
+                                                   opacity=opacity,
+                                                   background=background,
+                                                   blur=blur,
+                                                   img_format=img_format,
+                                                   clip=clip,
+                                                   refresh=refresh)
+                finally:
+                    _release_image_fetch()
 
                 if result and result[0]:
                     cherrypy.response.headers['Content-type'] = result[1]

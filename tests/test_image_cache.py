@@ -192,3 +192,63 @@ def test_bad_image_path_is_not_fetched(fetched, img):
 def test_good_image_path_is_fetched(fetched, img, sent):
     assert webserve.WebInterface().real_pms_image_proxy(img=img) == NEW
     assert fetched == [sent]
+
+
+def test_saturated_fetches_return_local_fallback_and_keep_cache_hits(cache, app_config, monkeypatch):
+    monkeypatch.setattr(webserve.cherrypy.server, "thread_pool", 2)
+    monkeypatch.setattr(webserve.plexpy, "PROG_DIR", str(TEMPLATES.parents[2]))
+    def serve(path, content_type):
+        try:
+            return Path(path).read_bytes()
+        except FileNotFoundError:
+            raise webserve.NotFound()
+
+    monkeypatch.setattr(webserve, "serve_file", serve)
+    path = cached_file(cache)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_image(self, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return NEW, "image/png"
+
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", slow_image)
+    worker = threading.Thread(target=fetch)
+    worker.start()
+    try:
+        assert entered.wait(10)
+        assert webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2") == OLD
+        expected = (Path(webserve.plexpy.PROG_DIR) / "data" / webserve.common.DEFAULT_IMAGES["poster"]).read_bytes()
+        assert webserve.WebInterface().real_pms_image_proxy(
+            img="/library/metadata/2/thumb", fallback="poster") == expected
+        assert webserve.cherrypy.response.headers['Cache-Control'] == "max-age=0,no-cache,no-store"
+        assert webserve.WebInterface().real_pms_image_proxy(
+            img="/library/metadata/2/thumb", fallback="/library/metadata/3/thumb") is None
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    assert path.read_bytes() == NEW
+
+
+def test_single_worker_never_starts_remote_fetch(fetched, app_config, monkeypatch):
+    monkeypatch.setattr(webserve.cherrypy.server, "thread_pool", 1)
+    assert webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb") is None
+    assert fetched == []
+
+
+def test_failed_fetch_releases_permit_before_recursive_fallback(fetched, app_config, monkeypatch):
+    monkeypatch.setattr(webserve.cherrypy.server, "thread_pool", 2)
+    calls = []
+
+    def fail_then_succeed(self, **kwargs):
+        calls.append(kwargs["img"])
+        if len(calls) == 1:
+            raise RuntimeError("Plex unavailable")
+        return NEW, "image/png"
+
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", fail_then_succeed)
+    assert webserve.WebInterface().real_pms_image_proxy(
+        img="/library/metadata/1/thumb", fallback="/library/metadata/2/thumb") == NEW
+    assert calls == ["/library/metadata/1/thumb", "/library/metadata/2/thumb"]
