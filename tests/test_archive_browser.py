@@ -941,9 +941,6 @@ def test_home_library_cards_picker_marks_an_archived_library(server, db, other_l
     archived = cards.filter(has_text="Other")
     normal = cards.filter(has_text="Movies")
     icon = archived.locator("i.fa-archive")
-    page.locator("#sortable_home_library_cards").screenshot(
-        path="/var/tmp/claude/claude-1001/-home-phernandez-orca-workspaces-Tautulli-archive-undelete-hide-lib/"
-             "dc5ac4fe-ab3f-4582-9d7d-bf7bb1a1c383/scratchpad/home-library-cards-picker.png")
 
     assert icon.count() == 1
     assert normal.locator("i.fa-archive").count() == 0
