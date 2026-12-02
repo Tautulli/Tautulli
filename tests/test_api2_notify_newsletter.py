@@ -7,6 +7,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 from plexpy import newsletter_handler, newsletters
 from plexpy.api2 import API2
 
@@ -25,7 +27,7 @@ def sent(app_db, app_config, monkeypatch):
 @pytest.mark.parametrize("extra", [{}, {"notify_action": "on_cron"}])
 def test_notify_newsletter_sends_as_api(sent, app_config, extra):
     api = API2()
-    out = json.loads(api._api_run(apikey=app_config.API_KEY, cmd="notify_newsletter", newsletter_id="1", **extra))
+    out = json.loads(run_api(api, apikey=app_config.API_KEY, cmd="notify_newsletter", newsletter_id="1", **extra))
 
     assert api._api_response_code == 200
     assert out["response"]["data"] == {"newsletter_notification_id": 7}

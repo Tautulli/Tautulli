@@ -2,6 +2,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 from plexpy import database
 from plexpy.api2 import API2
 from plexpy.datafactory import DataFactory
@@ -171,7 +173,7 @@ def alice_row_id(app_db, app_config):
 
 
 def delete_by_row_ids(app_db, app_config, cmd, row_ids):
-    out = API2()._api_run(apikey=app_config.API_KEY, cmd=cmd, row_ids=row_ids)
+    out = run_api(API2(), apikey=app_config.API_KEY, cmd=cmd, row_ids=row_ids)
     plays = app_db.select_single("SELECT COUNT(*) AS n FROM session_history")["n"]
     return json.loads(out)["response"]["result"], plays
 

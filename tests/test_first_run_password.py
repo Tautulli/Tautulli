@@ -6,6 +6,7 @@ import jwt
 
 import pytest
 
+from plexpy import webstate
 import plexpy
 from plexpy import webauth, webserve
 
@@ -156,7 +157,7 @@ def login_page(app_config, monkeypatch):
     monkeypatch.setattr(webserve, "get_session_info", lambda: {})
     monkeypatch.setattr(webserve, "get_session_csrf_token", lambda: "")
     monkeypatch.setattr(webserve.helpers, "pms_name", lambda: "")
-    monkeypatch.setattr(webserve.cherrypy.response, "headers", {}, raising=False)
+    monkeypatch.setattr(webstate.response, "headers", {}, raising=False)
     return lambda: webserve.serve_template("login.html", title="Login", redirect_uri="")
 
 

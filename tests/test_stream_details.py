@@ -16,6 +16,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 import plexpy.session
 from plexpy import datafactory
 from plexpy import webserve  # noqa: F401  (registers the handlers on API2)
@@ -63,6 +65,6 @@ def test_history_row_is_not_a_current_session(app_db, app_config, params, curren
     app_config.API_ENABLED = 1
     app_config.API_KEY = "a" * 32
 
-    out = API2()._api_run(apikey=app_config.API_KEY, cmd="get_stream_data", **params)
+    out = run_api(API2(), apikey=app_config.API_KEY, cmd="get_stream_data", **params)
 
     assert json.loads(out)["response"]["data"]["current_session"] == current

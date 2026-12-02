@@ -8,6 +8,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 from plexpy import plextv, pmsconnect
 from plexpy import webserve  # noqa: F401  (registers the handlers on API2)
 from plexpy.api2 import API2
@@ -36,7 +38,7 @@ def terminate(app_db, app_config, monkeypatch):
                         lambda self, session_id="", reason="": ended.append(session_id) or Ok())
 
     def run(**kwargs):
-        out = json.loads(API2()._api_run(apikey=app_config.API_KEY, cmd="terminate_session", **kwargs))
+        out = json.loads(run_api(API2(), apikey=app_config.API_KEY, cmd="terminate_session", **kwargs))
         return out["response"]["result"], out["response"]["message"], ended
     return run
 

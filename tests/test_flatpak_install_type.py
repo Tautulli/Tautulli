@@ -1,4 +1,4 @@
-import cherrypy
+from plexpy import webstate
 import pytest
 
 import plexpy
@@ -103,7 +103,7 @@ def test_update_endpoint_redirects_flatpak(flatpak, app_config, monkeypatch):
     monkeypatch.setattr(plexpy, 'HTTP_ROOT', '/')
     monkeypatch.setattr(webserve.WebInterface, 'do_state_change', lambda self, *a, **k: state.append(a))
 
-    with pytest.raises(cherrypy.HTTPRedirect):
+    with pytest.raises(webstate.HTTPRedirect):
         webserve.WebInterface().update()
 
     assert state == []

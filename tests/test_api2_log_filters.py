@@ -5,8 +5,10 @@ The DataTables search matches substrings, so notifier 1 also matched 10 and 21.
 
 import json
 
-import cherrypy
+from plexpy import webstate
 import pytest
+
+from tests.web_helpers import run_api
 
 from plexpy import webserve  # noqa: F401  (registers the handlers on API2)
 from plexpy.api2 import API2
@@ -23,8 +25,8 @@ def api(app_db, app_config):
                       [newsletter_id, action])
 
     def run(cmd, id_key, **kwargs):
-        out = API2()._api_run(apikey=app_config.API_KEY, cmd=cmd, **kwargs)
-        assert cherrypy.response.status == 200
+        out = run_api(API2(), apikey=app_config.API_KEY, cmd=cmd, **kwargs)
+        assert webstate.response.status == 200
         data = json.loads(out)["response"]["data"]
         rows = [(row[id_key], row["notify_action"]) for row in data["data"]]
         assert data["recordsFiltered"] == len(rows)

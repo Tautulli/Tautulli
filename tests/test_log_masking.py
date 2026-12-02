@@ -4,6 +4,7 @@ import logging
 
 import pytest
 
+from plexpy import webstate
 from plexpy import logger
 
 PLEX_DIRECT_URL = "https://{}.0123456789abcdef0123456789abcdef.plex.direct:32400"
@@ -68,7 +69,7 @@ def test_failed_login_lines_send_the_keep_ip_mark(
 
     app_config.LOG_BLACKLIST = log_blacklist
     app_config.LOG_LOGIN_IP = log_login_ip
-    monkeypatch.setattr(webauth.cherrypy.request.remote, "ip", "8.8.8.8", raising=False)
+    monkeypatch.setattr(webstate.request.remote, "ip", "8.8.8.8", raising=False)
     monkeypatch.setattr(webauth, "check_credentials", lambda **kwargs: (False, None, None))
     monkeypatch.setattr(webauth.AuthController, "on_login", lambda self, **kwargs: None)
     controller = webauth.AuthController()
@@ -93,7 +94,7 @@ def test_failed_login_line_masks_the_ip_by_default(monkeypatch, caplog, app_conf
     from plexpy import webauth
 
     app_config.LOG_BLACKLIST = 1
-    monkeypatch.setattr(webauth.cherrypy.request.remote, "ip", "8.8.8.8", raising=False)
+    monkeypatch.setattr(webstate.request.remote, "ip", "8.8.8.8", raising=False)
     monkeypatch.setattr(webauth, "check_rate_limit", lambda ip: 30)
 
     with caplog.at_level("DEBUG", logger="tautulli"):

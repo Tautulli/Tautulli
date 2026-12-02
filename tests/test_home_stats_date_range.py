@@ -7,6 +7,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 from plexpy import webserve  # noqa: F401  (registers the handlers on API2)
 from plexpy.api2 import API2
 
@@ -26,7 +28,7 @@ def api(app_db, app_config):
 
     def run(**kwargs):
         call = API2()
-        out = json.loads(call._api_run(apikey=app_config.API_KEY, cmd="get_home_stats", stat_id="top_movies",
+        out = json.loads(run_api(call, apikey=app_config.API_KEY, cmd="get_home_stats", stat_id="top_movies",
                                        time_range="30", **kwargs))
         return call._api_response_code, [row["title"] for row in out["response"]["data"]["rows"]]
     return run

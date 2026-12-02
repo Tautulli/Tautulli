@@ -1,45 +1,18 @@
-"""Without a password, only loopback and local network clients get in.
+"""Without a password, only loopback and local network clients get in."""
 
-The tests send requests through a WSGI call with a chosen peer address,
-so no socket is opened.
-"""
-
-import io
-import os
+import asyncio
+from http import HTTPStatus
 import re
-import sys
 
-import cherrypy
 import pytest
 
-import plexpy
-from plexpy import webserve, webstart
-
-
-class Mounted(Exception):
-    pass
+from plexpy import webapp
+from tests.web_helpers import make_app, send
 
 
 def build_conf(app_config, monkeypatch, password=""):
-    config = {}
-
-    def mount(root, script_name='', config=None, _captured=config):
-        _captured.update(config)
-        raise Mounted
-
-    monkeypatch.setattr(plexpy, "PROG_DIR", os.path.dirname(os.path.dirname(plexpy.__file__)))
-    monkeypatch.setattr(plexpy, "HTTP_ROOT", plexpy.HTTP_ROOT)
-    monkeypatch.setattr(plexpy, "AUTH_ENABLED", plexpy.AUTH_ENABLED)
-    monkeypatch.setattr(cherrypy.tree, "mount", mount)
-    monkeypatch.setattr(cherrypy.config, "update", lambda *args, **kwargs: None)
-    webstart._log_refused.cache_clear()
-
-    with pytest.raises(Mounted):
-        webstart.initialize({"enable_https": False, "https_cert": "", "https_cert_chain": "", "https_key": "",
-                             "http_host": "0.0.0.0", "http_port": 0, "http_environment": "production",
-                             "http_proxy": False, "http_root": "/", "http_username": "admin",
-                             "http_password": password, "http_basic_auth": False})
-    return config
+    webapp._log_refused.cache_clear()
+    return make_app(app_config, monkeypatch, http_password=password)
 
 
 @pytest.fixture
@@ -48,17 +21,10 @@ def conf(app_config, monkeypatch):
 
 
 def get(conf, path, peer, **headers):
-    app = cherrypy.Application(webserve.WebInterface(), "", config=conf)
-    status = []
-    environ = {"REQUEST_METHOD": "GET", "PATH_INFO": path, "SCRIPT_NAME": "", "QUERY_STRING": "",
-               "SERVER_NAME": "localhost", "SERVER_PORT": "80", "SERVER_PROTOCOL": "HTTP/1.1",
-               "HTTP_HOST": "localhost", "REMOTE_ADDR": peer,
-               "wsgi.url_scheme": "http", "wsgi.input": io.BytesIO(), "wsgi.errors": sys.stderr,
-               "wsgi.version": (1, 0), "wsgi.multithread": False, "wsgi.multiprocess": False, "wsgi.run_once": False}
-    for name, value in headers.items():
-        environ["HTTP_" + name.upper()] = value
-    body = b"".join(app(environ, lambda s, h, exc_info=None: status.append(s)))
-    return status[0], body
+    headers = {name.replace("_", "-"): value for name, value in headers.items()}
+    response = asyncio.run(send(conf, "GET", path, peer=peer, headers=headers))
+    status = response.status_code
+    return f"{status} {HTTPStatus(status).phrase}", response.content
 
 
 @pytest.mark.parametrize("peer", [
@@ -83,7 +49,7 @@ def test_other_clients_are_refused(conf, peer):
 @pytest.fixture
 def warnings(monkeypatch):
     messages = []
-    monkeypatch.setattr(webstart.logger, "warn", lambda fmt, *args: messages.append(fmt % args))
+    monkeypatch.setattr(webapp.logger, "warn", lambda fmt, *args: messages.append(fmt % args))
     return messages
 
 
@@ -158,16 +124,9 @@ def test_addresses_just_outside_the_local_networks_are_refused(conf, peer):
 
 
 def test_the_refusal_is_plain_text(conf):
-    app = cherrypy.Application(webserve.WebInterface(), "", config=conf)
-    headers = []
-    environ = {"REQUEST_METHOD": "GET", "PATH_INFO": "/", "SCRIPT_NAME": "", "QUERY_STRING": "",
-               "SERVER_NAME": "localhost", "SERVER_PORT": "80", "SERVER_PROTOCOL": "HTTP/1.1",
-               "HTTP_HOST": "localhost", "REMOTE_ADDR": "8.8.8.8",
-               "wsgi.url_scheme": "http", "wsgi.input": io.BytesIO(), "wsgi.errors": sys.stderr,
-               "wsgi.version": (1, 0), "wsgi.multithread": False, "wsgi.multiprocess": False, "wsgi.run_once": False}
-    b"".join(app(environ, lambda s, h, exc_info=None: headers.extend(h)))
+    response = asyncio.run(send(conf, "GET", "/", peer="8.8.8.8"))
 
-    assert dict(headers)["Content-Type"].startswith("text/plain")
+    assert response.headers["Content-Type"].startswith("text/plain")
 
 
 def test_the_api_is_gated(conf):
@@ -223,7 +182,7 @@ def test_the_proxy_setting_refuses_a_proxy_that_sends_only_x_real_ip(conf, app_c
 def test_the_log_names_the_forwarded_client(conf, app_config, monkeypatch):
     app_config.HTTP_PROXY = 1
     messages = []
-    monkeypatch.setattr(webstart.logger, "warn", lambda *args: messages.append(args))
+    monkeypatch.setattr(webapp.logger, "warn", lambda *args: messages.append(args))
 
     get(conf, "/", "127.0.0.1", X_Forwarded_For="8.8.8.8")
 
@@ -233,7 +192,7 @@ def test_the_log_names_the_forwarded_client(conf, app_config, monkeypatch):
 
 def test_the_startup_warning_follows_the_gate(app_config, monkeypatch):
     messages = []
-    monkeypatch.setattr(webstart.logger, "warn", lambda *args: messages.append(args[0]))
+    monkeypatch.setattr(webapp.logger, "warn", lambda *args: messages.append(args[0]))
 
     build_conf(app_config, monkeypatch)
     assert any("only loopback and local network" in m and "allow_public_no_password = 1 in config.ini" in m
@@ -255,7 +214,7 @@ def test_a_public_peer_is_refused_even_with_the_proxy_setting(conf, app_config):
 
 def test_each_refused_address_is_logged_once(conf, monkeypatch):
     messages = []
-    monkeypatch.setattr(webstart.logger, "warn", lambda *args: messages.append(args))
+    monkeypatch.setattr(webapp.logger, "warn", lambda *args: messages.append(args))
 
     for _ in range(3):
         get(conf, "/", "8.8.8.8")
@@ -272,7 +231,7 @@ def test_the_refusal_log_remembers_recent_addresses(conf, warnings):
 
 def test_the_refusal_log_forgets_the_oldest_address_after_1000(conf, monkeypatch):
     messages = []
-    monkeypatch.setattr(webstart.logger, "warn", lambda *args: messages.append(args))
+    monkeypatch.setattr(webapp.logger, "warn", lambda *args: messages.append(args))
 
     for i in range(1001):
         get(conf, "/", "2.0.%d.%d" % (i // 256, i % 256))
@@ -284,14 +243,13 @@ def test_the_refusal_log_forgets_the_oldest_address_after_1000(conf, monkeypatch
 def test_the_gate_is_off_with_a_password(app_config, monkeypatch):
     conf = build_conf(app_config, monkeypatch, password="hash")
 
-    assert not conf["/"]["tools.nopwgate.on"]
+    assert not get(conf, "/", "8.8.8.8")[0].startswith("403")
 
 
 def test_the_gate_is_off_with_the_opt_out_key(app_config, monkeypatch):
     app_config.ALLOW_PUBLIC_NO_PASSWORD = 1
     conf = build_conf(app_config, monkeypatch)
 
-    assert not conf["/"]["tools.nopwgate.on"]
     assert not get(conf, "/", "8.8.8.8")[0].startswith("403")
 
 

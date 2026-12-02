@@ -6,7 +6,9 @@ import_database once required "app", so the API always answered
 """
 
 import json
-import threading
+from types import SimpleNamespace
+
+from tests.web_helpers import run_api
 
 from plexpy import webserve  # noqa: F401  (registers import_database on API2)
 from plexpy.api2 import API2
@@ -23,9 +25,9 @@ def test_api_import_database_reaches_validation(app_config, tmp_path, monkeypatc
     def no_thread(*args, **kwargs):
         raise AssertionError("an import thread must not start")
 
-    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    monkeypatch.setattr(webserve, "threading", SimpleNamespace(Thread=no_thread))
 
-    out = API2()._api_run(cmd="import_database", apikey=app_config.API_KEY,
+    out = run_api(API2(), cmd="import_database", apikey=app_config.API_KEY,
                           database_path=str(not_a_db), method="merge")
     response = json.loads(out)["response"]
 
@@ -50,10 +52,10 @@ def test_api_import_database_passes_arguments_to_import(app_config, tmp_path, mo
             pass
 
     monkeypatch.setattr(webserve.database, "validate_database", lambda database=None: "success")
-    monkeypatch.setattr(webserve.threading, "Thread", FakeThread)
+    monkeypatch.setattr(webserve, "threading", SimpleNamespace(Thread=FakeThread))
 
     # table_name is a stale parameter from old clients and must land in kwargs.
-    out = API2()._api_run(cmd="import_database", apikey=app_config.API_KEY,
+    out = run_api(API2(), cmd="import_database", apikey=app_config.API_KEY,
                           database_path=str(a_db), method="overwrite", backup="true",
                           table_name="x")
     response = json.loads(out)["response"]

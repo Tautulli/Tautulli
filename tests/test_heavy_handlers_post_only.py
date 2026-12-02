@@ -2,17 +2,13 @@
 
 A GET link from another site carries the SameSite=Lax session cookie, and
 the CSRF check skips GET. These handlers must refuse GET so the check applies.
-Each test sends a real WSGI request through the mounted CherryPy app.
+Each test sends a request through the ASGI app.
 """
 
-import io
-import sys
-
-import cherrypy
 import pytest
 
-from plexpy import libraries, webserve
-from tests.test_static_files import static_config  # noqa: F401
+from plexpy import libraries, webauth
+from tests.web_helpers import make_app, request
 
 calls = []
 
@@ -26,26 +22,14 @@ class FakeLibraries(object):
         return method
 
 
-def request(app, method, path, query=""):
-    status = []
-    environ = {"REQUEST_METHOD": method, "PATH_INFO": path, "SCRIPT_NAME": "", "QUERY_STRING": query,
-               "SERVER_NAME": "localhost", "SERVER_PORT": "80", "SERVER_PROTOCOL": "HTTP/1.1",
-               "HTTP_HOST": "localhost", "REMOTE_ADDR": "127.0.0.1",
-               "CONTENT_LENGTH": "0", "wsgi.url_scheme": "http", "wsgi.input": io.BytesIO(),
-               "wsgi.errors": sys.stderr, "wsgi.version": (1, 0), "wsgi.multithread": False,
-               "wsgi.multiprocess": False, "wsgi.run_once": False}
-    body = b"".join(app(environ, lambda s, headers, exc_info=None: status.append(s)))
-    return status[0], body
-
 
 @pytest.fixture
-def app(static_config, app_config, monkeypatch):  # noqa: F811
+def app(app_config, monkeypatch):
     # These tests cover HTTP methods, not CSRF.
-    for config in static_config.values():
-        config["tools.csrf.on"] = False
+    monkeypatch.setattr(webauth, "check_csrf_token", lambda: None)
     del calls[:]
     monkeypatch.setattr(libraries, "Libraries", FakeLibraries)
-    return cherrypy.Application(webserve.WebInterface(), "", config=static_config)
+    return make_app(app_config, monkeypatch)
 
 
 @pytest.mark.parametrize("path, query", [

@@ -25,7 +25,7 @@ import time
 import traceback
 from hmac import compare_digest
 
-import cherrypy
+from plexpy import webstate
 import xmltodict
 
 import plexpy
@@ -51,6 +51,8 @@ class API2(object):
 
     def __init__(self, **kwargs):
         if API2._api_valid_methods_cached is None:
+            # Import the web handlers that register API commands via addtoapi.
+            from plexpy import webserve  # noqa: F401
             API2._api_valid_methods_cached = frozenset(self._api_docs().keys())
         self._api_valid_methods = API2._api_valid_methods_cached
         self._api_authenticated = False
@@ -103,7 +105,7 @@ class API2(object):
             self._api_msg = 'API key not generated correctly'
             self._api_response_code = 401
 
-        elif 'apikey' not in kwargs and 'X-Api-Key' not in cherrypy.request.headers:
+        elif 'apikey' not in kwargs and 'X-Api-Key' not in webstate.request.headers:
             self._api_msg = 'Parameter apikey is required or X-Api-Key header is required'
             self._api_response_code = 401
 
@@ -116,7 +118,7 @@ class API2(object):
             self._api_response_code = 400
 
         self._api_callback = kwargs.pop('callback', None)
-        self._api_apikey = cherrypy.request.headers.get('X-Api-Key', kwargs.pop('apikey', None))
+        self._api_apikey = webstate.request.headers.get('X-Api-Key', kwargs.pop('apikey', None))
         self._api_cmd = kwargs.pop('cmd', None)
         self._api_debug = kwargs.pop('debug', False)
         self._api_profileme = kwargs.pop('profileme', None)
@@ -659,7 +661,7 @@ General optional parameters:
                 out['response']['data'] = {'error': out['response']['message']}
 
         if self._api_out_type == 'json':
-            cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+            webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
             try:
                 if self._api_debug:
                     out = json.dumps(out, indent=4, sort_keys=True, ensure_ascii=False)
@@ -667,8 +669,8 @@ General optional parameters:
                     out = json.dumps(out, ensure_ascii=False)
                 if self._api_callback is not None:
                     if not re.match(r'^[a-zA-Z_$][a-zA-Z0-9_$.]*$', self._api_callback):
-                        raise cherrypy.HTTPError(400, 'Invalid callback identifier')
-                    cherrypy.response.headers['Content-Type'] = 'application/javascript'
+                        raise webstate.HTTPError(400, 'Invalid callback identifier')
+                    webstate.response.headers['Content-Type'] = 'application/javascript'
                     # wrap with JSONP call if requested
                     out = self._api_callback + '(' + out + ');'
             # if we fail to generate the output fake an error
@@ -679,7 +681,7 @@ General optional parameters:
                 out['result'] = 'error'
 
         elif self._api_out_type == 'xml':
-            cherrypy.response.headers['Content-Type'] = 'application/xml;charset=UTF-8'
+            webstate.response.headers['Content-Type'] = 'application/xml;charset=UTF-8'
             try:
                 out = xmltodict.unparse(out, pretty=True)
             except Exception as e:
@@ -702,7 +704,7 @@ General optional parameters:
 
         return out.encode('utf-8')
 
-    def _api_run(self, *args, **kwargs):
+    async def _api_run(self, **kwargs):
         """ handles the stuff from the handler """
 
         # Make sure the device ID is not shown in the logs
@@ -718,7 +720,7 @@ General optional parameters:
         result = None
         logger.api_debug('Tautulli APIv2 :: API called with kwargs: %s' % kwargs)
 
-        self._api_validate(**kwargs)
+        await webstate.run_blocking(self._api_validate, **kwargs)
 
         if self._api_cmd and self._api_authenticated:
             call = getattr(self, self._api_cmd)
@@ -732,12 +734,12 @@ General optional parameters:
             # traceback in the browser
             try:
 
-                result = call(**self._api_kwargs)
+                result = await webstate.invoke(call, **self._api_kwargs)
             except Exception as e:
                 logger.api_exception('Tautulli APIv2 :: Failed to run %s with %s: %s' % (self._api_cmd, self._api_kwargs, e))
                 self._api_response_code = 500
                 if self._api_debug:
-                    cherrypy.request.show_tracebacks = True
+                    webstate.request.show_tracebacks = True
                     # Reraise the exception so the traceback hits the browser
                     raise
                 self._api_msg = 'Check the logs for errors'
@@ -787,5 +789,5 @@ General optional parameters:
         if not self._api_response_code:
             self._api_response_code = 500
 
-        cherrypy.response.status = self._api_response_code
+        webstate.response.status = self._api_response_code
         return self._api_out_as(self._api_responds(result_type=self._api_result_type, msg=self._api_msg, data=ret))

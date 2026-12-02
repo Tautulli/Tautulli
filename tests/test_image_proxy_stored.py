@@ -1,5 +1,7 @@
 """The image proxy fetches an http image only when Tautulli stored its URL."""
 
+import asyncio
+
 import pytest
 
 from plexpy import pmsconnect
@@ -16,16 +18,16 @@ def proxy(app_db, app_config, tmp_path, monkeypatch):
     app_config.CACHE_IMAGES = 0
     calls = []
 
-    def get_image(self, **kwargs):
+    async def get_image(self, client, **kwargs):
         calls.append(kwargs["img"])
         return IMAGE, "image/png"
 
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", get_image)
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
     return calls
 
 
 def get(**kwargs):
-    return webserve.WebInterface().real_pms_image_proxy(**kwargs)
+    return asyncio.run(webserve.WebInterface().real_pms_image_proxy(**kwargs))
 
 
 def history(db, **values):
@@ -108,11 +110,11 @@ def test_library_image_needs_no_rating_key(proxy, app_db):
 
 
 def test_http_fallback_is_not_fetched(proxy, monkeypatch):
-    def get_image(self, **kwargs):
+    async def get_image(self, client, **kwargs):
         proxy.append(kwargs["img"])
         return None
 
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", get_image)
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
     assert get(img="/library/metadata/1/thumb", fallback=IMG) is None
     assert proxy == ["/library/metadata/1/thumb"]
 
@@ -124,7 +126,7 @@ def test_unstored_url_with_return_hash_writes_nothing(proxy, app_db):
 
 def test_hash_route_serves_an_http_image_stored_in_the_hash_table(proxy, app_db):
     app_db.upsert("image_hash_lookup", {"img_hash": "abc"}, {"img": IMG, "rating_key": None})
-    assert webserve.WebInterface().image("abc.png") == IMAGE
+    assert asyncio.run(webserve.WebInterface().image("abc.png")) == IMAGE
     assert proxy == [IMG]
 
 

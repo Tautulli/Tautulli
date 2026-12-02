@@ -1,6 +1,6 @@
 """Tests for API key authentication handling in API2."""
 
-import cherrypy
+from plexpy import webstate
 import pytest
 
 from plexpy.api2 import API2
@@ -14,7 +14,7 @@ def validate(app_config, monkeypatch):
     app_config.API_KEY = KEY
 
     def run(headers=None, **kwargs):
-        monkeypatch.setattr(cherrypy.request, "headers", dict(headers or {}), raising=False)
+        monkeypatch.setattr(webstate.request, "headers", dict(headers or {}), raising=False)
         api = API2()
         return api, api._api_validate(**kwargs)
 

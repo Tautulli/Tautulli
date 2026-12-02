@@ -33,10 +33,8 @@ import time
 import zipfile
 from urllib.parse import urlencode
 
-import cherrypy
-from cherrypy.lib.static import serve_file, serve_fileobj, serve_download
-from cherrypy._cperror import NotFound
-import cherrypy_cors
+from plexpy import webstate
+from plexpy.webstate import NotFound, serve_bytes, serve_download, serve_file
 
 from hashing_passwords import make_hash
 from mako.lookup import TemplateLookup
@@ -96,6 +94,28 @@ _ACTIVITY_CACHE_TTL = 2  # seconds
 _activity_cache = {}
 
 
+def _cache_plex_image(path, image):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile(dir=directory, suffix='.tmp', delete=False)
+    try:
+        with temp:
+            temp.write(image)
+
+        # Publish only the complete image. Windows may forbid replacing a
+        # file another request has open, so keep serving the prior cache.
+        try:
+            os.replace(temp.name, path)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.remove(temp.name)
+        except FileNotFoundError:
+            pass
+
+
+
 def get_current_activity_cached():
     cache_key = get_session_user_id()
     now = time.time()
@@ -128,7 +148,7 @@ def serve_template(template_name, **kwargs):
     _session = get_session_info()
     _csrf_token = get_session_csrf_token()
 
-    cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+    webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
 
     try:
         template = TEMPLATE_LOOKUP.get_template(template_name)
@@ -172,15 +192,15 @@ def mako_error_handler(context, error):
 
 
 class BaseRedirect(object):
-    @cherrypy.expose
-    def index(self):
-        raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT)
+    @webstate.expose
+    async def index(self):
+        raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
-    @cherrypy.expose
-    def status(self, *args, **kwargs):
+    @webstate.expose
+    async def status(self, *args, **kwargs):
         path = '/' + '/'.join(args) if args else ''
         query = '?' + urlencode(kwargs) if kwargs else ''
-        raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + 'status' + path + query)
+        raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + 'status' + path + query)
 
 
 class WebInterface(object):
@@ -190,18 +210,18 @@ class WebInterface(object):
     def __init__(self):
         self.interface_dir = os.path.join(str(plexpy.PROG_DIR), 'data/')
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def index(self, **kwargs):
         if plexpy.CONFIG.FIRST_RUN_COMPLETE:
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + "home")
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + "home")
         else:
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + "welcome")
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + "welcome")
 
 
     ##### Welcome #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def welcome(self, **kwargs):
         config = {
@@ -217,13 +237,13 @@ class WebInterface(object):
         # The setup wizard just refreshes the page on submit so we must redirect to home if config set.
         if plexpy.CONFIG.FIRST_RUN_COMPLETE:
             plexpy.initialize_scheduler()
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + "home")
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + "home")
         else:
             return serve_template(template_name="welcome.html", title="Welcome", config=config)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def save_pms_token(self, token=None, client_id=None, **kwargs):
         if token is not None:
@@ -232,8 +252,8 @@ class WebInterface(object):
             plexpy.CONFIG.PMS_CLIENT_ID = client_id
         plexpy.CONFIG.write()
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_server_list")
     def discover(self, all_servers=True, **kwargs):
@@ -273,7 +293,7 @@ class WebInterface(object):
 
     ##### Home #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def home(self, **kwargs):
         config = {
@@ -285,8 +305,8 @@ class WebInterface(object):
         }
         return serve_template(template_name="index.html", title="Home", config=config)
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_date_formats(self, **kwargs):
@@ -320,7 +340,7 @@ class WebInterface(object):
 
         return formats
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_current_activity(self, **kwargs):
 
@@ -332,7 +352,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_current_activity.")
             return serve_template(template_name="current_activity.html", data=None)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_current_activity_instance(self, session_key=None, **kwargs):
 
@@ -344,9 +364,9 @@ class WebInterface(object):
         else:
             return serve_template(template_name="current_activity_instance.html", session=None)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def terminate_session(self, session_key='', session_id='', message='', **kwargs):
@@ -374,7 +394,7 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to terminate session.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def open_plex_xml(self, endpoint='', plextv=False, **kwargs):
         if helpers.bool_true(plextv):
@@ -388,7 +408,7 @@ class WebInterface(object):
         url = base_url + endpoint + ('?' + urlencode(kwargs) if kwargs else '')
         return serve_template(template_name="xml_shortcut.html", title="Plex XML", url=url)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def home_stats(self, time_range=30, stats_type='plays', stats_count=10, include_archived=None, **kwargs):
         data_factory = datafactory.DataFactory()
@@ -399,7 +419,7 @@ class WebInterface(object):
 
         return serve_template(template_name="home_stats.html", title="Stats", data=stats_data)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def library_stats(self, include_archived=None, **kwargs):
         data_factory = datafactory.DataFactory()
@@ -411,7 +431,7 @@ class WebInterface(object):
 
         return serve_template(template_name="library_stats.html", title="Library Stats", data=stats_data)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_recently_added(self, count='0', media_type='', **kwargs):
 
@@ -428,9 +448,9 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_recently_added.")
             return serve_template(template_name="recently_added.html", data=None)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def regroup_history(self, **kwargs):
@@ -441,9 +461,9 @@ class WebInterface(object):
         return {'result': 'success',
                 'message': 'Regrouping play history started. Check the logs to monitor any problems.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_temp_sessions(self, **kwargs):
@@ -459,9 +479,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Flush sessions failed.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_recently_added(self, **kwargs):
@@ -476,13 +496,13 @@ class WebInterface(object):
 
     ##### Libraries #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def libraries(self, **kwargs):
         return serve_template(template_name="libraries.html", title="Libraries")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @sanitize_out()
     @addtoapi("get_libraries_table")
@@ -572,13 +592,13 @@ class WebInterface(object):
                                                         include_deleted=helpers.bool_true(include_deleted))
 
         if library_list is None:
-            cherrypy.response.status = 500
+            webstate.response.status = 500
             return {'result': 'error', 'message': 'Unable to retrieve library list.'}
 
         return library_list
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @sanitize_out()
     @addtoapi("get_library_names")
@@ -612,9 +632,9 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_library_sections.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def refresh_libraries_list(self, **kwargs):
         """ Manually refresh the libraries list. """
@@ -626,11 +646,11 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Unable to refresh libraries list.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def library(self, section_id=None, **kwargs):
         if not allow_session_library(section_id):
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT)
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
         config = {
             "get_file_sizes": plexpy.CONFIG.GET_FILE_SIZES,
@@ -650,7 +670,7 @@ class WebInterface(object):
 
         return serve_template(template_name="library.html", title="Library", data=library_details, config=config)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def edit_library_dialog(self, section_id=None, **kwargs):
         if section_id:
@@ -664,8 +684,8 @@ class WebInterface(object):
         return serve_template(template_name="edit_library.html", title="Edit Library",
                               data=result, server_id=plexpy.CONFIG.PMS_IDENTIFIER, status_message=status_message)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     @addtoapi()
     def edit_library(self, section_id=None, **kwargs):
@@ -705,7 +725,7 @@ class WebInterface(object):
                 logger.exception("Unable to update library section_id %r." % section_id)
                 return "Failed to update library."
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def library_watch_time_stats(self, section_id=None, include_archived=None, **kwargs):
         if not allow_session_library(section_id):
@@ -724,7 +744,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for library_watch_time_stats.")
             return serve_template(template_name="user_watch_time_stats.html", data=None, title="Watch Stats")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def library_user_stats(self, section_id=None, include_archived=None, **kwargs):
         if not allow_session_library(section_id):
@@ -743,7 +763,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for library_user_stats.")
             return serve_template(template_name="library_user_stats.html", data=None, title="Player Stats")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def library_recently_watched(self, section_id=None, limit='10', include_archived=None, **kwargs):
         if not allow_session_library(section_id):
@@ -762,7 +782,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for library_recently_watched.")
             return serve_template(template_name="user_recently_watched.html", data=None, title="Recently Watched")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def library_recently_added(self, section_id=None, limit='10', **kwargs):
         if not allow_session_library(section_id):
@@ -780,9 +800,9 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for library_recently_added.")
             return serve_template(template_name="library_recently_added.html", data=None, title="Recently Added")
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @sanitize_out()
     @addtoapi()
@@ -884,8 +904,8 @@ class WebInterface(object):
 
         return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi("get_collections_table")
     def get_collections_list(self, section_id=None, **kwargs):
@@ -921,8 +941,8 @@ class WebInterface(object):
 
         return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @sanitize_out()
     @addtoapi("get_playlists_table")
@@ -961,9 +981,9 @@ class WebInterface(object):
 
         return result
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_media_info_file_sizes(self, section_id=None, rating_key=None, **kwargs):
         get_file_sizes_hold = plexpy.CONFIG.GET_FILE_SIZES_HOLD
@@ -994,8 +1014,8 @@ class WebInterface(object):
 
         return {'success': result}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_library(self, section_id=None, include_last_accessed=False, include_archived=None, **kwargs):
@@ -1043,8 +1063,8 @@ class WebInterface(object):
         else:
             logger.warn("Library details requested but no section_id received.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_library_watch_time_stats(self, section_id=None, grouping=None, query_days=None, include_archived=None,
@@ -1096,8 +1116,8 @@ class WebInterface(object):
         else:
             logger.warn("Library watch time stats requested but no section_id received.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_library_user_stats(self, section_id=None, grouping=None, include_archived=None, **kwargs):
@@ -1146,9 +1166,9 @@ class WebInterface(object):
         else:
             logger.warn("Library user stats requested but no section_id received.")
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_all_library_history(self, server_id=None, section_id=None, row_ids=None, **kwargs):
@@ -1178,9 +1198,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'No server id and section id or row ids received.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_library(self, server_id=None, section_id=None, row_ids=None, **kwargs):
@@ -1209,9 +1229,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'No server id and section id or row ids received.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def undelete_library(self, section_id=None, section_name=None, row_ids=None, **kwargs):
@@ -1242,9 +1262,9 @@ class WebInterface(object):
             return {'result': 'success', 'message': 'Restored library with %s.' % msg}
         return {'result': 'error', 'message': 'Unable to restore library. Invalid section_id, section_name or row_ids.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_media_info_cache(self, section_id, **kwargs):
@@ -1278,13 +1298,13 @@ class WebInterface(object):
 
     ##### Users #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def users(self, **kwargs):
         return serve_template(template_name="users.html", title="Users")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @sanitize_out()
     @addtoapi("get_users_table")
@@ -1378,14 +1398,14 @@ class WebInterface(object):
                                                   include_deleted=include_deleted)
 
         if user_list is None:
-            cherrypy.response.status = 500
+            webstate.response.status = 500
             return {'result': 'error', 'message': 'Unable to retrieve user list.'}
 
         return user_list
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def refresh_users_list(self, **kwargs):
         """ Manually refresh the users list. """
@@ -1397,11 +1417,11 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Unable to refresh users list.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def user(self, user_id=None, **kwargs):
         if not allow_session_user(user_id):
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT)
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
         if user_id:
             try:
@@ -1416,7 +1436,7 @@ class WebInterface(object):
 
         return serve_template(template_name="user.html", title="User", data=user_details)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def edit_user_dialog(self, user=None, user_id=None, **kwargs):
         if user_id:
@@ -1429,8 +1449,8 @@ class WebInterface(object):
 
         return serve_template(template_name="edit_user.html", title="Edit User", data=result, status_message=status_message)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     @addtoapi()
     def edit_user(self, user_id=None, **kwargs):
@@ -1474,7 +1494,7 @@ class WebInterface(object):
                 status_message = "Failed to update user."
                 return status_message
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def user_watch_time_stats(self, user=None, user_id=None, include_archived=None, **kwargs):
         if not allow_session_user(user_id):
@@ -1493,7 +1513,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for user_watch_time_stats.")
             return serve_template(template_name="user_watch_time_stats.html", data=None, title="Watch Stats")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def user_player_stats(self, user=None, user_id=None, include_archived=None, **kwargs):
         if not allow_session_user(user_id):
@@ -1512,7 +1532,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for user_player_stats.")
             return serve_template(template_name="user_player_stats.html", data=None, title="Player Stats")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_user_recently_watched(self, user=None, user_id=None, limit='10', include_archived=None, **kwargs):
         if not allow_session_user(user_id):
@@ -1531,8 +1551,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_user_recently_watched.")
             return serve_template(template_name="user_recently_watched.html", data=None, title="Recently Watched")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @sanitize_out()
     @addtoapi()
@@ -1604,13 +1624,13 @@ class WebInterface(object):
                                                       include_archived=helpers.bool_true(include_archived))
 
         if history is None:
-            cherrypy.response.status = 500
+            webstate.response.status = 500
             return {'result': 'error', 'message': 'Unable to retrieve user IP history.'}
 
         return history
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @sanitize_out()
     @addtoapi()
@@ -1673,14 +1693,14 @@ class WebInterface(object):
                                                       kwargs=kwargs)
 
         if history is None:
-            cherrypy.response.status = 500
+            webstate.response.status = 500
             return {'result': 'error', 'message': 'Unable to retrieve user login history.'}
 
         return history
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def logout_user_session(self, row_ids=None, **kwargs):
@@ -1705,8 +1725,8 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Unable to logout user session.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_user(self, user_id=None, include_last_seen=False, include_archived=None, **kwargs):
@@ -1756,8 +1776,8 @@ class WebInterface(object):
         else:
             logger.warn("User details requested but no user_id received.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_user_watch_time_stats(self, user_id=None, grouping=None, query_days=None, include_archived=None,
@@ -1808,8 +1828,8 @@ class WebInterface(object):
         else:
             logger.warn("User watch time stats requested but no user_id received.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_user_player_stats(self, user_id=None, grouping=None, include_archived=None, **kwargs):
@@ -1858,9 +1878,9 @@ class WebInterface(object):
         else:
             logger.warn("User watch time stats requested but no user_id received.")
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_all_user_history(self, user_id=None, row_ids=None, **kwargs):
@@ -1887,9 +1907,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'No user id or row ids received.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_user(self, user_id=None, row_ids=None, **kwargs):
@@ -1918,9 +1938,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'No user id or row ids received.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def undelete_user(self, user_id=None, username=None, row_ids=None, **kwargs):
@@ -1954,7 +1974,7 @@ class WebInterface(object):
 
     ##### History #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def history(self, **kwargs):
         config = {
@@ -1963,8 +1983,8 @@ class WebInterface(object):
 
         return serve_template(template_name="history.html", title="History", config=config)
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @sanitize_out()
     @addtoapi()
@@ -2173,12 +2193,12 @@ class WebInterface(object):
                                                       include_archived=include_archived)
 
         if history is None:
-            cherrypy.response.status = 500
+            webstate.response.status = 500
             return {'result': 'error', 'message': 'Unable to retrieve history.'}
 
         return history
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_stream_data(self, row_id=None, session_key=None, user=None, **kwargs):
 
@@ -2187,8 +2207,8 @@ class WebInterface(object):
 
         return serve_template(template_name="stream_data.html", title="Stream Data", data=stream_data, user=user)
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi('get_stream_data')
     def get_stream_data_api(self, row_id=None, session_key=None, **kwargs):
@@ -2268,7 +2288,7 @@ class WebInterface(object):
 
         return stream_data
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_ip_address_details(self, ip_address=None, **kwargs):
         if not helpers.is_valid_ip(ip_address):
@@ -2279,9 +2299,9 @@ class WebInterface(object):
         return serve_template(template_name="ip_address_modal.html", title="IP Address Details",
                               data=ip_address, public=public, kwargs=kwargs)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("delete_history")
     def delete_history_rows(self, row_ids=None, **kwargs):
@@ -2313,13 +2333,13 @@ class WebInterface(object):
 
     ##### Graphs #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def graphs(self, **kwargs):
         return serve_template(template_name="graphs.html", title="Graphs")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @sanitize_out()
     @addtoapi()
@@ -2349,8 +2369,8 @@ class WebInterface(object):
 
         return user_names
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_by_date(self, time_range='30', user_id=None, y_axis='plays', grouping=None,
@@ -2395,8 +2415,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_by_date.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_by_dayofweek(self, time_range='30', user_id=None, y_axis='plays', grouping=None,
@@ -2441,8 +2461,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_by_dayofweek.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_by_hourofday(self, time_range='30', user_id=None, y_axis='plays', grouping=None,
@@ -2487,8 +2507,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_by_hourofday.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_per_month(self, time_range='12', y_axis='plays', user_id=None, grouping=None,
@@ -2533,8 +2553,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_per_month.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_by_top_10_platforms(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
@@ -2579,8 +2599,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_by_top_10_platforms.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_by_top_10_users(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
@@ -2625,8 +2645,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_by_top_10_users.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_by_stream_type(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
@@ -2670,8 +2690,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_by_stream_type.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_concurrent_streams_by_stream_type(self, time_range='30', user_id=None,
@@ -2710,8 +2730,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_concurrent_streams_by_stream_type.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_by_source_resolution(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
@@ -2755,8 +2775,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_by_source_resolution.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_plays_by_stream_resolution(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
@@ -2800,8 +2820,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_plays_by_stream_resolution.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_stream_type_by_top_10_users(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
@@ -2845,8 +2865,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_stream_type_by_top_10_users.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_stream_type_by_top_10_platforms(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
@@ -2890,7 +2910,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_stream_type_by_top_10_platforms.")
             return result
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def history_table_modal(self, **kwargs):
         if kwargs.get('user_id') and not allow_session_user(kwargs['user_id']):
@@ -2901,13 +2921,13 @@ class WebInterface(object):
 
     ##### Sync #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def sync(self, **kwargs):
         return serve_template(template_name="sync.html", title="Synced Items")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @sanitize_out()
     @requireAuth()
     def get_sync(self, machine_id=None, user_id=None, **kwargs):
@@ -2928,9 +2948,9 @@ class WebInterface(object):
 
         return output
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def delete_sync_rows(self, client_id=None, sync_id=None, **kwargs):
         """ Delete a synced item from a device.
@@ -2959,13 +2979,13 @@ class WebInterface(object):
 
 
     ##### Logs #####
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def logs(self, **kwargs):
         plex_log_files = log_reader.list_plex_logs()
         return serve_template(template_name="logs.html", title="Log", plex_log_files=plex_log_files)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_log(self, logfile='', **kwargs):
         json_data = helpers.process_json_kwargs(json_kwargs=kwargs.get('json_data'))
@@ -3047,8 +3067,8 @@ class WebInterface(object):
             'data': rows,
         })
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_plex_log(self, logfile='', **kwargs):
@@ -3091,8 +3111,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve Plex log file '%s'." % logfile)
             return {'result': 'error', 'message': "Plex log file '%s.log' not found." % logfile}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @sanitize_out()
     @addtoapi()
@@ -3163,13 +3183,13 @@ class WebInterface(object):
         notification_logs = data_factory.get_notification_log(kwargs=kwargs, custom_where=custom_where)
 
         if notification_logs is None:
-            cherrypy.response.status = 500
+            webstate.response.status = 500
             return {'result': 'error', 'message': 'Unable to retrieve notification logs.'}
 
         return notification_logs
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @sanitize_out()
     @addtoapi()
@@ -3242,14 +3262,14 @@ class WebInterface(object):
         newsletter_logs = data_factory.get_newsletter_log(kwargs=kwargs, custom_where=custom_where)
 
         if newsletter_logs is None:
-            cherrypy.response.status = 500
+            webstate.response.status = 500
             return {'result': 'error', 'message': 'Unable to retrieve newsletter logs.'}
 
         return newsletter_logs
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_notification_log(self, **kwargs):
@@ -3273,9 +3293,9 @@ class WebInterface(object):
 
         return {'result': res, 'message': msg}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_newsletter_log(self, **kwargs):
@@ -3299,9 +3319,9 @@ class WebInterface(object):
 
         return {'result': res, 'message': msg}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_login_log(self, **kwargs):
@@ -3325,9 +3345,9 @@ class WebInterface(object):
 
         return {'result': res, 'message': msg}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def delete_logs(self, logfile='', **kwargs):
         if logfile == "tautulli_api":
@@ -3349,8 +3369,8 @@ class WebInterface(object):
 
         return {'result': result, 'message': msg}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth()
     def log_js_errors(self, page, message, file, line, **kwargs):
         """ Logs javascript errors from the web interface. """
@@ -3363,7 +3383,7 @@ class WebInterface(object):
         )
         return "js error logged."
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def logFile(self, logfile='', **kwargs):
         if logfile == "tautulli_api":
@@ -3383,7 +3403,7 @@ class WebInterface(object):
 
     ##### Settings #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def settings(self, **kwargs):
         settings_dict = {}
@@ -3406,9 +3426,9 @@ class WebInterface(object):
 
         return serve_template(template_name="settings.html", title="Settings", config=settings_dict)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def configUpdate(self, **kwargs):
         # Handle the variable config options. Note - keys with False values aren't getting passed
@@ -3584,31 +3604,31 @@ class WebInterface(object):
         logger.info("Tautulli WebInterface :: Settings saved.")
         return {'result': 'success', 'message': 'Settings saved.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def check_pms_token(self, **kwargs):
         plextv.notify_token_expired()
         if plexpy.plextv_token_is_bad():
-            cherrypy.response.status = 401
+            webstate.response.status = 401
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_pms_downloads(self, update_channel, **kwargs):
         plex_tv = plextv.PlexTV()
         downloads = plex_tv.get_plex_downloads(update_channel=update_channel)
         return downloads
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_server_resources(self, **kwargs):
         return plextv.get_server_resources(return_server=True, **kwargs)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def backup_config(self, **kwargs):
         """ Creates a manual backup of the plexpy.db file """
@@ -3620,23 +3640,23 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Config backup failed.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_configuration_table(self, **kwargs):
         return serve_template(template_name="configuration_table.html")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_scheduler_table(self, **kwargs):
         return serve_template(template_name="scheduler_table.html")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_queue_modal(self, queue=None, **kwargs):
         return serve_template(template_name="queue_modal.html", queue=queue)
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_server_update_params(self, **kwargs):
         plex_tv = plextv.PlexTV()
@@ -3651,9 +3671,9 @@ class WebInterface(object):
                 'pms_update_distro': plexpy.CONFIG.PMS_UPDATE_DISTRO,
                 'pms_update_distro_build': plexpy.CONFIG.PMS_UPDATE_DISTRO_BUILD}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def backup_db(self, **kwargs):
         """ Creates a manual backup of the plexpy.db file """
@@ -3665,8 +3685,8 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Database backup failed.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_notifiers(self, notify_action=None, include_last_triggered=True, **kwargs):
@@ -3698,15 +3718,15 @@ class WebInterface(object):
         result = notifiers.get_notifiers(notify_action=notify_action, include_last_triggered=include_last_triggered)
         return result
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_notifiers_table(self, **kwargs):
         result = notifiers.get_notifiers(include_last_triggered=True)
         return serve_template(template_name="notifiers_table.html", notifiers_list=result)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_notifier(self, notifier_id=None, **kwargs):
@@ -3729,8 +3749,8 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to delete notifier.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_notifier_config(self, notifier_id=None, **kwargs):
@@ -3776,7 +3796,7 @@ class WebInterface(object):
         result = notifiers.get_notifier_config(notifier_id=notifier_id, mask_passwords=True)
         return result
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_notifier_config_modal(self, notifier_id=None, **kwargs):
         result = notifiers.get_notifier_config(notifier_id=notifier_id, mask_passwords=True)
@@ -3788,9 +3808,9 @@ class WebInterface(object):
 
         return serve_template(template_name="notifier_config.html", notifier=result, parameters=parameters)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def add_notifier_config(self, agent_id=None, **kwargs):
@@ -3814,9 +3834,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to add notification agent.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def set_notifier_config(self, notifier_id=None, **kwargs):
@@ -3850,7 +3870,7 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to save notification agent.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_notify_text_preview(self, notify_action='', subject='', body='', agent_id=0, agent_name='', **kwargs):
         if str(agent_id).isdigit():
@@ -3872,8 +3892,8 @@ class WebInterface(object):
 
         return serve_template(template_name="notifier_text_preview.html", text=text, agent=agent_name)
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_notifier_parameters(self, **kwargs):
@@ -3901,9 +3921,9 @@ class WebInterface(object):
 
         return parameters
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def send_notification(self, notifier_id=None, subject='Tautulli', body='Test notification', notify_action='', **kwargs):
         """ Send a notification using Tautulli.
@@ -3921,7 +3941,7 @@ class WebInterface(object):
                 None
             ```
         """
-        cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+        webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
 
         test = 'test ' if notify_action == 'test' else ''
 
@@ -3944,8 +3964,8 @@ class WebInterface(object):
             logger.warn("Unable to send %snotification, no notifier_id received." % test)
             return {'result': 'error', 'message': 'No notifier id received.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_browser_notifications(self, **kwargs):
         result = notifiers.get_browser_notifications()
@@ -3960,12 +3980,12 @@ class WebInterface(object):
             logger.warn('Unable to retrieve browser notifications.')
             return None
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def facebook_auth(self, app_id='', app_secret='', redirect_uri='', **kwargs):
-        cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+        webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
 
         facebook_notifier = notifiers.FACEBOOK()
         url = facebook_notifier._get_authorization(app_id=app_id,
@@ -3977,10 +3997,10 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'msg': 'Failed to retrieve authorization url.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def facebook_redirect(self, code='', **kwargs):
-        cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+        webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
 
         facebook = notifiers.FACEBOOK()
         access_token = facebook._get_credentials(code)
@@ -3992,8 +4012,8 @@ class WebInterface(object):
         else:
             return "Failed to request authorization from Facebook. Check the Tautulli logs for details.<br />You may close this page."
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def facebook_retrieve_token(self, **kwargs):
         if plexpy.CONFIG.FACEBOOK_TOKEN == 'temp':
@@ -4005,11 +4025,11 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'msg': 'Failed to request authorization.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     def osxnotifyregister(self, app, **kwargs):
-        cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+        webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
         from osxnotify import registerapp as osxnotify
 
         result, msg = osxnotify.registerapp(app)
@@ -4021,9 +4041,9 @@ class WebInterface(object):
             logger.warn(msg)
         return msg
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def zapier_test_hook(self, zapier_hook='', **kwargs):
         success = notifiers.ZAPIER(config={'hook': zapier_hook})._test_hook()
@@ -4032,15 +4052,15 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'msg': 'Failed to send test Zapier webhook.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_mobile_devices_table(self, **kwargs):
         result = mobile_app.get_mobile_devices()
         return serve_template(template_name="mobile_devices_table.html", devices_list=result)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def verify_mobile_device(self, device_token='', cancel=False, **kwargs):
         if helpers.bool_true(cancel):
@@ -4054,16 +4074,16 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Device not registered.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_mobile_device_config_modal(self, mobile_device_id=None, **kwargs):
         result = mobile_app.get_mobile_device_config(mobile_device_id=mobile_device_id)
 
         return serve_template(template_name="mobile_device_config.html", device=result)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def set_mobile_device_config(self, mobile_device_id=None, **kwargs):
@@ -4087,9 +4107,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to save mobile device.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_mobile_device(self, mobile_device_id=None, device_id=None, **kwargs):
@@ -4114,10 +4134,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to delete device.'}
 
-    @cherrypy.config(**{'response.timeout': 3600})
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def import_database(self, database_file=None, database_path=None, method=None, backup=False, **kwargs):
@@ -4177,9 +4196,9 @@ class WebInterface(object):
                 helpers.delete_file(database_path)
             return {'result': 'error', 'message': db_check_msg}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def import_config(self, config_file=None, config_path=None, backup=False, **kwargs):
@@ -4232,18 +4251,18 @@ class WebInterface(object):
                 'message': 'Config import has started. Check the logs to monitor any problems. '
                            'Tautulli will restart automatically.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def import_database_tool(self, **kwargs):
         return serve_template(template_name="app_import.html", title="Import Tautulli Database")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def import_config_tool(self, **kwargs):
         return serve_template(template_name="config_import.html", title="Import Tautulli Configuration")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def browse_path(self, key=None, path=None, filter_ext=''):
         if key:
@@ -4257,8 +4276,8 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Invalid path.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_server_id(self, hostname=None, port=None, identifier=None, ssl=0, manual=0,
@@ -4354,8 +4373,8 @@ class WebInterface(object):
             logger.warn('Unable to retrieve the PMS identifier.')
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_server_info(self, **kwargs):
@@ -4386,7 +4405,7 @@ class WebInterface(object):
         server = plextv.get_server_resources(return_info=True)
         return server
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_server_pref(self, pref=None, **kwargs):
@@ -4410,9 +4429,9 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_server_pref.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def generate_api_key(self, device=None, **kwargs):
         apikey = ''
@@ -4430,8 +4449,8 @@ class WebInterface(object):
 
         return apikey
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def update_check(self, **kwargs):
@@ -4515,37 +4534,37 @@ class WebInterface(object):
         return serve_template(template_name="shutdown.html", signal=signal, title=title,
                               new_http_root=new_http_root, message=message, timer=timer, quote=quote)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     def shutdown(self, **kwargs):
         return self.do_state_change('shutdown', 'Shutting Down', 15)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     def restart(self, **kwargs):
         return self.do_state_change('restart', 'Restarting', 30)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     def update(self, **kwargs):
         if plexpy.DOCKER or plexpy.SNAP or plexpy.FLATPAK:
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + "home")
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + "home")
 
         # Show changelog after updating
         plexpy.CONFIG.UPDATE_SHOW_CHANGELOG = 1
         plexpy.CONFIG.write()
         return self.do_state_change('update', 'Updating', 120)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     def checkout_git_branch(self, git_remote=None, git_branch=None, **kwargs):
         if git_branch == plexpy.CONFIG.GIT_BRANCH:
             logger.warn("Already on the %s branch" % git_branch)
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + "home")
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + "home")
 
         # Set the new git remote and branch
         plexpy.CONFIG.GIT_REMOTE = git_remote
@@ -4553,21 +4572,21 @@ class WebInterface(object):
         plexpy.CONFIG.write()
         return self.do_state_change('checkout', 'Switching Git Branches', 120)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     def reset_git_install(self, **kwargs):
         return self.do_state_change('reset', 'Resetting to {}'.format(common.RELEASE), 120)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
+    @webstate.expose
+    @webstate.post_only
     @requireAuth(member_of("admin"))
     def restart_import_config(self, **kwargs):
         if config.IMPORT_THREAD:
             config.IMPORT_THREAD.start()
         return self.do_state_change(None, 'Importing a Config', 15)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_changelog(self, latest_only=False, since_prev_release=False, update_shown=False, **kwargs):
         latest_only = helpers.bool_true(latest_only)
@@ -4586,11 +4605,11 @@ class WebInterface(object):
 
     ##### Info #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def info(self, rating_key=None, guid=None, source=None, section_id=None, user_id=None, **kwargs):
         if rating_key and not str(rating_key).isdigit():
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT)
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
         metadata = None
 
@@ -4624,17 +4643,17 @@ class WebInterface(object):
 
         if metadata:
             if metadata['section_id'] and not allow_session_library(metadata['section_id']):
-                raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT)
+                raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
             return serve_template(template_name="info.html", metadata=metadata, title="Info",
                                   config=config, source=source, user_info=user_info)
         else:
             if get_session_user_id():
-                raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT)
+                raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
             else:
                 return self.update_metadata(rating_key)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_item_children(self, rating_key='', media_type=None, **kwargs):
 
@@ -4648,7 +4667,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_item_children.")
             return serve_template(template_name="info_children_list.html", data=None, title="Children List")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_item_children_related(self, rating_key='', title='', **kwargs):
 
@@ -4660,7 +4679,7 @@ class WebInterface(object):
         else:
             return serve_template(template_name="info_collection_list.html", data=None, title=title)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def item_watch_time_stats(self, rating_key=None, guid=None, media_type=None, include_archived=None, **kwargs):
         if rating_key or guid:
@@ -4676,7 +4695,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for item_watch_time_stats.")
             return serve_template(template_name="user_watch_time_stats.html", data=None, title="Watch Stats")
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def item_user_stats(self, rating_key=None, guid=None, media_type=None, include_archived=None, **kwargs):
         if rating_key or guid:
@@ -4692,8 +4711,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for item_user_stats.")
             return serve_template(template_name="library_user_stats.html", data=None, title="Player Stats")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_item_watch_time_stats(self, rating_key=None, media_type=None, grouping=None, query_days=None,
@@ -4753,8 +4772,8 @@ class WebInterface(object):
         else:
             logger.warn("Item watch time stats requested but no rating_key received.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_item_user_stats(self, rating_key=None, media_type=None, grouping=None, include_archived=None, **kwargs):
@@ -4807,8 +4826,8 @@ class WebInterface(object):
         else:
             logger.warn("Item user stats requested but no rating_key received.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_children_metadata")
     def get_children_metadata_details(self, rating_key='', media_type=None, **kwargs):
@@ -4886,9 +4905,9 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_children_metadata_details.")
             return metadata
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi('notify_recently_added')
     def send_manual_on_created(self, notifier_id='', rating_key='', **kwargs):
@@ -4928,23 +4947,23 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Notification failed.'}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
-    def pms_image_proxy(self, **kwargs):
+    async def pms_image_proxy(self, **kwargs):
         """ See real_pms_image_proxy docs string"""
 
         refresh = False
-        if helpers.bool_true(kwargs.get('refresh')) or 'no-cache' in cherrypy.request.headers.get('Cache-Control', ''):
+        if helpers.bool_true(kwargs.get('refresh')) or 'no-cache' in webstate.request.headers.get('Cache-Control', ''):
             refresh = False if get_session_user_id() else True
 
         kwargs['refresh'] = refresh
 
-        return self.real_pms_image_proxy(**kwargs)
+        return await self.real_pms_image_proxy(**kwargs)
 
     @addtoapi('pms_image_proxy')
-    def real_pms_image_proxy(self, img=None, rating_key=None, width=750, height=1000,
-                             opacity=100, background='000000', blur=0, img_format='png',
-                             fallback=None, refresh=False, clip=False, **kwargs):
+    async def real_pms_image_proxy(self, img=None, rating_key=None, width=750, height=1000,
+                                   opacity=100, background='000000', blur=0, img_format='png',
+                                   fallback=None, refresh=False, clip=False, **kwargs):
         """ Gets an image from the PMS and saves it to the image cache directory.
 
             ```
@@ -4968,12 +4987,12 @@ class WebInterface(object):
                 None
             ```
         """
-        cherrypy.response.headers['Cache-Control'] = 'max-age=2592000'  # 30 days
+        webstate.response.headers['Cache-Control'] = 'max-age=2592000'  # 30 days
 
         if isinstance(img, str) and img.startswith('interfaces/default/images'):
             resource_dir = os.path.join(plexpy.PROG_DIR, 'data/interfaces/default/images')
             img_path = os.path.join(plexpy.PROG_DIR, 'data', img)
-            if not helpers.is_subdir(img_path, resource_dir):
+            if not await webstate.run_blocking(helpers.is_subdir, img_path, resource_dir):
                 return
 
             ext = img.rsplit(".", 1)[-1]
@@ -4981,13 +5000,13 @@ class WebInterface(object):
                 content_type = 'image/svg+xml'
             else:
                 content_type = 'image/{}'.format(ext)
-            return serve_file(path=img_path, content_type=content_type)
+            return await webstate.run_blocking(serve_file, path=img_path, content_type=content_type)
 
         if not img and not rating_key:
             if fallback in common.DEFAULT_IMAGES:
                 fbi = common.DEFAULT_IMAGES[fallback]
                 fp = os.path.join(plexpy.PROG_DIR, 'data', fbi)
-                return serve_file(path=fp, content_type='image/png')
+                return await webstate.run_blocking(serve_file, path=fp, content_type='image/png')
             logger.warn('No image input received.')
             return
 
@@ -5000,11 +5019,11 @@ class WebInterface(object):
                 img = '/library/metadata/{}/thumb'.format(rating_key)
 
         if img and img.lower().startswith('http'):
-            if not WebInterface._is_stored_image(img, rating_key):
+            if not await webstate.run_blocking(WebInterface._is_stored_image, img, rating_key):
                 logger.warn('Unknown image URL received.')
                 if fallback in common.DEFAULT_IMAGES:
                     fp = os.path.join(plexpy.PROG_DIR, 'data', common.DEFAULT_IMAGES[fallback])
-                    return serve_file(path=fp, content_type='image/png')
+                    return await webstate.run_blocking(serve_file, path=fp, content_type='image/png')
                 return
 
         if img and not img.lower().startswith('http'):
@@ -5025,7 +5044,7 @@ class WebInterface(object):
             if rating_key != img_rating_key:
                 rating_key = img_rating_key
 
-        img_hash = notification_handler.set_hash_image_info(
+        img_hash = await webstate.run_blocking(notification_handler.set_hash_image_info,
             img=img, rating_key=rating_key, width=width, height=height,
             opacity=opacity, background=background, blur=blur, fallback=fallback,
             add_to_db=(return_hash and not img.lower().startswith('http'))
@@ -5041,9 +5060,6 @@ class WebInterface(object):
         c_dir = os.path.join(plexpy.CONFIG.CACHE_DIR, 'images')
         ffp = os.path.join(c_dir, fp)
 
-        if not os.path.exists(c_dir):
-            os.makedirs(c_dir, exist_ok=True)
-
         clip = helpers.bool_true(clip)
         refresh = helpers.bool_true(refresh)
 
@@ -5051,38 +5067,22 @@ class WebInterface(object):
             if not plexpy.CONFIG.CACHE_IMAGES or refresh or 'indexes' in img:
                 raise NotFound
 
-            return serve_file(path=ffp, content_type='image/jpeg' if img_format == 'jpg' else 'image/png')
+            return await webstate.run_blocking(serve_file, path=ffp,
+                                      content_type='image/jpeg' if img_format == 'jpg' else 'image/png')
 
         except NotFound:
             # the image does not exist, download it from pms
             try:
-                pms_connect = pmsconnect.PmsConnect()
-                pms_connect.request_handler._silent = True
-                result = pms_connect.get_image(img=img,
-                                               width=width,
-                                               height=height,
-                                               opacity=opacity,
-                                               background=background,
-                                               blur=blur,
-                                               img_format=img_format,
-                                               clip=clip,
-                                               refresh=refresh)
+                pms_connect = await webstate.run_blocking(pmsconnect.PmsConnect)
+                result = await pms_connect.get_image_async(
+                    webstate.request.plex_client, img=img, width=width, height=height, opacity=opacity,
+                    background=background, blur=blur, img_format=img_format, clip=clip, refresh=refresh,
+                )
 
                 if result and result[0]:
-                    cherrypy.response.headers['Content-type'] = result[1]
+                    webstate.response.headers['Content-type'] = result[1]
                     if plexpy.CONFIG.CACHE_IMAGES and 'indexes' not in img:
-                        # A request serving the cached file reads its size first and its
-                        # bytes later. Writing in place let it read a half written file.
-                        # Write a temp file and swap in the whole image instead.
-                        tmp = '%s.%d.tmp' % (ffp, threading.get_ident())
-                        with open(tmp, 'wb') as f:
-                            f.write(result[0])
-                        try:
-                            os.replace(tmp, ffp)
-                        except OSError:
-                            # Windows refuses to replace a file another request has open.
-                            # That request serves the same image.
-                            os.remove(tmp)
+                        await webstate.run_blocking(_cache_plex_image, ffp, result[0])
 
                     return result[0]
                 else:
@@ -5090,13 +5090,13 @@ class WebInterface(object):
 
             except Exception as e:
                 logger.warn("Failed to get image %s, falling back to %s." % (img, fallback))
-                cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+                webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
                 if fallback in common.DEFAULT_IMAGES:
                     fbi = common.DEFAULT_IMAGES[fallback]
                     fp = os.path.join(plexpy.PROG_DIR, 'data', fbi)
-                    return serve_file(path=fp, content_type='image/png')
+                    return await webstate.run_blocking(serve_file, path=fp, content_type='image/png')
                 elif fallback:
-                    return WebInterface.real_pms_image_proxy(
+                    return await WebInterface.real_pms_image_proxy(
                         self, img=fallback, rating_key=None, width=width, height=height,
                         opacity=opacity, background=background, blur=blur, img_format=img_format,
                         fallback=None, refresh=refresh, clip=clip, **kwargs)
@@ -5123,19 +5123,19 @@ class WebInterface(object):
         args.append(img)
         return bool(database.MonitorDatabase().select_single(sql, args))
 
-    @cherrypy.expose
-    def image(self, *args, **kwargs):
+    @webstate.expose
+    async def image(self, *args, **kwargs):
         if args:
-            cherrypy.response.headers['Cache-Control'] = 'max-age=3600'  # 1 hour
+            webstate.response.headers['Cache-Control'] = 'max-age=3600'  # 1 hour
 
             if len(args) >= 2 and args[0] == 'images':
                 resource_dir = os.path.join(plexpy.PROG_DIR, 'data/interfaces/default')
                 img_path = os.path.join(resource_dir, *args)
-                if not helpers.is_subdir(img_path, os.path.join(resource_dir, 'images')):
+                if not await webstate.run_blocking(helpers.is_subdir, img_path, os.path.join(resource_dir, 'images')):
                     return
 
                 try:
-                    return serve_file(path=img_path, content_type='image/png')
+                    return await webstate.run_blocking(serve_file, path=img_path, content_type='image/png')
                 except NotFound:
                     return
 
@@ -5144,18 +5144,18 @@ class WebInterface(object):
             if img_hash in common.DEFAULT_IMAGES:
                 fbi = common.DEFAULT_IMAGES[img_hash]
                 fp = os.path.join(plexpy.PROG_DIR, 'data', fbi)
-                return serve_file(path=fp, content_type='image/png')
+                return await webstate.run_blocking(serve_file, path=fp, content_type='image/png')
 
-            img_info = notification_handler.get_hash_image_info(img_hash=img_hash)
+            img_info = await webstate.run_blocking(notification_handler.get_hash_image_info, img_hash=img_hash)
 
             if img_info:
                 # The hash identifies the image and its parameters. Pass only
                 # the stored info, so the request query string has no effect.
-                return self.real_pms_image_proxy(**img_info)
+                return await self.real_pms_image_proxy(**img_info)
 
         return
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     @addtoapi()
     def download_config(self, **kwargs):
@@ -5176,14 +5176,14 @@ class WebInterface(object):
             cfg.write()
         except Exception:
             logger.exception("Tautulli WebInterface :: Failed to export config.")
-            cherrypy.response.status = 500
-            cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+            webstate.response.status = 500
+            webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
             return {'result': 'error', 'message': 'Error downloading config. Check the logs.'}
 
-        cherrypy.request.hooks.attach('on_end_request', helpers.delete_file, file_path=temp_path)
+        webstate.on_response_close(helpers.delete_file, file_path=temp_path)
         return serve_download(temp_path, name=config_file)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     @addtoapi()
     def download_database(self, **kwargs):
@@ -5221,17 +5221,14 @@ class WebInterface(object):
         except Exception as e:
             logger.exception("Tautulli WebInterface :: Failed to export database: %s", e)
             helpers.delete_file(temp_path)
-            cherrypy.response.status = 500
-            cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+            webstate.response.status = 500
+            webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
             return {'result': 'error', 'message': 'Error downloading database. Check the logs.'}
 
-        # When cherrypy has tools.sessions.on: True, the body is not streamed.
-        # Explicitly set the response to stream so that the file is streamed to the client.
-        cherrypy.response.stream = True
-        cherrypy.request.hooks.attach('on_end_request', helpers.delete_file, file_path=temp_path)
+        webstate.on_response_close(helpers.delete_file, file_path=temp_path)
         return serve_download(temp_path, name=database_file)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     @addtoapi()
     def download_log(self, logfile='', **kwargs):
@@ -5269,10 +5266,10 @@ class WebInterface(object):
                 temp.write(f.read())
                 temp_path = temp.name
 
-        cherrypy.request.hooks.attach('on_end_request', helpers.delete_file, file_path=temp_path)
+        webstate.on_response_close(helpers.delete_file, file_path=temp_path)
         return serve_download(temp_path, name=filename)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     @addtoapi()
     def download_plex_log(self, logfile='', **kwargs):
@@ -5291,7 +5288,7 @@ class WebInterface(object):
             ```
         """
         if not plexpy.CONFIG.PMS_LOGS_FOLDER:
-            cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+            webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
             return json.dumps({'result': 'error', 'message': 'Plex log folder not set in the settings.'}).encode('utf-8')
 
         if kwargs.get('log_type'):
@@ -5308,24 +5305,24 @@ class WebInterface(object):
                     temp.write(f.read())
                     temp_path = temp.name
 
-            cherrypy.request.hooks.attach('on_end_request', helpers.delete_file, file_path=temp_path)
+            webstate.on_response_close(helpers.delete_file, file_path=temp_path)
             return serve_download(temp_path, name=log_file_name)
         else:
-            cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+            webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
             return json.dumps({'result': 'error', 'message': "Plex log file '%s' not found." % log_file}).encode('utf-8')
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_image_cache(self, **kwargs):
         """ Delete and recreate the image cache directory. """
         return self.delete_cache(images=True)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_cache(self, images=False, **kwargs):
@@ -5360,9 +5357,9 @@ class WebInterface(object):
         logger.info(msg)
         return {'result': result, 'message': msg}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_hosted_images(self, rating_key='', service='', delete_all=False, **kwargs):
@@ -5397,9 +5394,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': f"Failed to delete hosted images: invalid service '{service}' provided."}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_lookup_info(self, rating_key='', service='', delete_all=False, **kwargs):
@@ -5435,13 +5432,13 @@ class WebInterface(object):
 
     ##### Search #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def search(self, query='', **kwargs):
         return serve_template(template_name="search.html", title="Search", query=query)
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi('search')
     def search_results(self, query='', limit='', **kwargs):
@@ -5481,7 +5478,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for search_results.")
             return result
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def get_search_results_children(self, query='', limit='', media_type=None, season_index=None, **kwargs):
 
@@ -5503,7 +5500,7 @@ class WebInterface(object):
 
     ##### Update Metadata #####
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def update_metadata(self, rating_key=None, query=None, update=False, **kwargs):
         query_string = query
@@ -5520,9 +5517,9 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for update_metadata.")
             return serve_template(template_name="update_metadata.html", query=query, update=update, title="Info")
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def update_metadata_details(self, old_rating_key, new_rating_key, media_type, single_update=False, **kwargs):
@@ -5563,8 +5560,8 @@ class WebInterface(object):
             return {'message': 'no data received'}
 
     # test code
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_new_rating_keys(self, rating_key='', media_type='', **kwargs):
@@ -5593,8 +5590,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_new_rating_keys.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_old_rating_keys(self, rating_key='', media_type='', **kwargs):
@@ -5623,8 +5620,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_old_rating_keys.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_pms_sessions_json(self, **kwargs):
         """ Get all the current sessions. """
@@ -5637,8 +5634,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_pms_sessions_json.")
             return False
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_metadata")
     def get_metadata_details(self, rating_key='', **kwargs):
@@ -5859,8 +5856,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_metadata_details.")
             return {'result': 'error', 'message': "Unable to retrieve metadata for rating_key '%s'" % rating_key}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_recently_added")
     def get_recently_added_details(self, start='0', count='0', media_type='', section_id='', **kwargs):
@@ -5956,8 +5953,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_recently_added_details.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_friends_list(self, **kwargs):
         """ Get the friends list of the server owner for Plex.tv. """
@@ -5970,8 +5967,8 @@ class WebInterface(object):
         else:
             logger.warn("Unable to retrieve data for get_friends_list.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_user_details(self, **kwargs):
         """ Get all details about a the server's owner from Plex.tv. """
@@ -5984,8 +5981,8 @@ class WebInterface(object):
         else:
             logger.warn("Unable to retrieve data for get_user_details.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_server_list(self, **kwargs):
         """ Find all servers published on Plex.tv """
@@ -5998,8 +5995,8 @@ class WebInterface(object):
         else:
             logger.warn("Unable to retrieve data for get_server_list.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_sync_lists(self, machine_id='', **kwargs):
         """ Get all items that are currently synced from the PMS. """
@@ -6011,8 +6008,8 @@ class WebInterface(object):
         else:
             logger.warn("Unable to retrieve data for get_sync_lists.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_servers(self, **kwargs):
         pms_connect = pmsconnect.PmsConnect()
@@ -6023,8 +6020,8 @@ class WebInterface(object):
         else:
             logger.warn("Unable to retrieve data for get_servers.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_servers_info(self, **kwargs):
@@ -6057,8 +6054,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_servers_info.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_server_identity(self, **kwargs):
@@ -6088,8 +6085,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_server_identity.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_server_friendly_name(self, **kwargs):
@@ -6114,8 +6111,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_server_friendly_name.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @sanitize_out()
     @addtoapi()
@@ -6456,8 +6453,8 @@ class WebInterface(object):
         except Exception as e:
             logger.exception("Unable to retrieve data for get_activity: %s" % e)
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_libraries")
     def get_full_libraries_list(self, **kwargs):
@@ -6496,8 +6493,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_full_libraries_list.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_users")
     def get_full_users_list(self, **kwargs):
@@ -6546,8 +6543,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_full_users_list.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @sanitize_out()
     def get_synced_items(self, machine_id='', user_id='', **kwargs):
@@ -6602,8 +6599,8 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_synced_items.")
             return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_sync_transcode_queue(self, **kwargs):
         """ Return details for currently syncing items. """
@@ -6615,8 +6612,8 @@ class WebInterface(object):
         else:
             logger.warn("Unable to retrieve data for get_sync_transcode_queue.")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_home_stats(self, grouping=None, time_range=30, stats_type='plays',
@@ -6740,7 +6737,7 @@ class WebInterface(object):
             logger.warn("Unable to retrieve data for get_home_stats.")
             return result
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     @addtoapi("arnold")
     def random_arnold_quotes(self, **kwargs):
@@ -6787,28 +6784,17 @@ class WebInterface(object):
 
     ### API ###
 
-    @cherrypy.expose
-    def api(self, *args, **kwargs):
-        if cherrypy.request.method == 'OPTIONS':
-            cherrypy_cors.preflight(
-                allowed_methods=['GET', 'POST', 'OPTIONS'],
-                allowed_headers=['Content-Type', 'X-Api-Key'],
-                allow_credentials=True,
-                max_age=86400
-            )
-            cherrypy.response.status = 204
-            cherrypy.response.headers['Content-Length'] = '0'
-            return
-
+    @webstate.expose
+    async def api(self, *args, **kwargs):
         if args and 'v2' in args[0]:
-            return API2()._api_run(**kwargs)
+            return await API2()._api_run(**kwargs)
         else:
-            cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+            webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
             return json.dumps(API2()._api_responds(result_type='error',
                                                    msg='Please use the /api/v2 endpoint.')).encode('utf-8')
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_tautulli_info(self, **kwargs):
@@ -6838,8 +6824,8 @@ class WebInterface(object):
         """
         return plexpy.get_tautulli_info()
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_pms_update(self, **kwargs):
@@ -6873,8 +6859,8 @@ class WebInterface(object):
         result = plex_tv.get_plex_update()
         return result
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_geoip_lookup(self, ip_address='', **kwargs):
@@ -6917,8 +6903,8 @@ class WebInterface(object):
             return {'result': 'success', 'data': geo_info}
         return {'result': 'error', 'message': 'Failed to lookup GeoIP info for address: %s' % ip_address}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth()
     @addtoapi()
     def get_whois_lookup(self, ip_address='', **kwargs):
@@ -6954,14 +6940,14 @@ class WebInterface(object):
         whois_info = helpers.whois_lookup(ip_address)
         return whois_info
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def get_plexpy_url(self, **kwargs):
         return helpers.get_plexpy_url()
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_newsletters(self, **kwargs):
@@ -6990,15 +6976,15 @@ class WebInterface(object):
         result = newsletters.get_newsletters()
         return result
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_newsletters_table(self, **kwargs):
         result = newsletters.get_newsletters()
         return serve_template(template_name="newsletters_table.html", newsletters_list=result)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_newsletter(self, newsletter_id=None, **kwargs):
@@ -7021,8 +7007,8 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to delete newsletter.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_newsletter_config(self, newsletter_id=None, **kwargs):
@@ -7066,15 +7052,15 @@ class WebInterface(object):
         result = newsletters.get_newsletter_config(newsletter_id=newsletter_id, mask_passwords=True)
         return result
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def get_newsletter_config_modal(self, newsletter_id=None, **kwargs):
         result = newsletters.get_newsletter_config(newsletter_id=newsletter_id, mask_passwords=True)
         return serve_template(template_name="newsletter_config.html", newsletter=result)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def add_newsletter_config(self, agent_id=None, **kwargs):
@@ -7098,9 +7084,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to add newsletter.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def set_newsletter_config(self, newsletter_id=None, **kwargs):
@@ -7124,9 +7110,9 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': 'Failed to save newsletter.'}
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     def send_newsletter(self, newsletter_id=None, subject='', body='', message='', notify_action='', **kwargs):
         """ Send a newsletter using Tautulli.
@@ -7142,7 +7128,7 @@ class WebInterface(object):
                 None
             ```
         """
-        cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+        webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
 
         test = 'test ' if notify_action == 'test' else ''
 
@@ -7165,44 +7151,43 @@ class WebInterface(object):
             logger.warn("Unable to send %snotification, no newsletter_id received." % test)
             return {'result': 'error', 'message': 'No newsletter id received.'}
 
-    @cherrypy.expose
-    def newsletter(self, *args, **kwargs):
-        request_uri = cherrypy.request.wsgi_environ['REQUEST_URI']
+    @webstate.expose
+    async def newsletter(self, *args, **kwargs):
+        request_uri = webstate.request.uri
         if plexpy.CONFIG.NEWSLETTER_AUTH == 2:
             redirect_uri = request_uri.replace('/newsletter', '/newsletter_auth')
-            raise cherrypy.HTTPRedirect(redirect_uri)
+            raise webstate.HTTPRedirect(redirect_uri)
 
         elif plexpy.CONFIG.NEWSLETTER_AUTH == 1 and plexpy.CONFIG.NEWSLETTER_PASSWORD:
             if len(args) >= 2 and args[0] == 'image':
-                return self.newsletter_auth(*args, **kwargs)
+                return await self.newsletter_auth(*args, **kwargs)
             elif compare_digest(kwargs.pop('key', ''), plexpy.CONFIG.NEWSLETTER_PASSWORD):
-                return self.newsletter_auth(*args, **kwargs)
+                return await self.newsletter_auth(*args, **kwargs)
             else:
-                return serve_template(template_name="newsletter_auth.html",
-                                      title="Newsletter Login",
-                                      uri=request_uri)
+                return await webstate.run_blocking(serve_template, template_name="newsletter_auth.html",
+                                          title="Newsletter Login", uri=request_uri)
 
         else:
-            return self.newsletter_auth(*args, **kwargs)
+            return await self.newsletter_auth(*args, **kwargs)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
-    def newsletter_auth(self, *args, **kwargs):
+    async def newsletter_auth(self, *args, **kwargs):
         if args:
             # Keep this for backwards compatibility for images through /newsletter/image
             if len(args) >= 2 and args[0] == 'image':
                 if args[1] == 'images':
                     resource_dir = os.path.join(plexpy.PROG_DIR, 'data/interfaces/default')
                     img_path = os.path.join(resource_dir, *args[1:])
-                    if not helpers.is_subdir(img_path, os.path.join(resource_dir, 'images')):
+                    if not await webstate.run_blocking(helpers.is_subdir, img_path, os.path.join(resource_dir, 'images')):
                         return
 
                     try:
-                        return serve_file(path=img_path, content_type='image/png')
+                        return await webstate.run_blocking(serve_file, path=img_path, content_type='image/png')
                     except NotFound:
                         return
 
-                return self.image(args[1])
+                return await self.image(args[1])
 
             if len(args) >= 2 and args[0] == 'id':
                 newsletter_id_name = args[1]
@@ -7211,11 +7196,10 @@ class WebInterface(object):
                 newsletter_id_name = None
                 newsletter_uuid = args[0]
 
-            newsletter = newsletter_handler.get_newsletter(newsletter_uuid=newsletter_uuid,
-                                                           newsletter_id_name=newsletter_id_name)
-            return newsletter
+            return await webstate.run_blocking(newsletter_handler.get_newsletter, newsletter_uuid=newsletter_uuid,
+                                      newsletter_id_name=newsletter_id_name)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def newsletter_preview(self, **kwargs):
         kwargs['preview'] = 'true'
@@ -7223,7 +7207,7 @@ class WebInterface(object):
                               title="Newsletter",
                               kwargs=kwargs)
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def real_newsletter(self, newsletter_id=None, start_date=None, end_date=None,
                         preview=False, raw=False, **kwargs):
@@ -7245,7 +7229,7 @@ class WebInterface(object):
                 raw = helpers.bool_true(raw)
 
                 if raw:
-                    cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+                    webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
                     return json.dumps(newsletter_agent.raw_data(preview=preview)).encode('utf-8')
 
                 return newsletter_agent.generate_newsletter(preview=preview)
@@ -7256,15 +7240,15 @@ class WebInterface(object):
         logger.warn("Failed to retrieve newsletter: Missing newsletter_id parameter.")
         return "Failed to retrieve newsletter: missing newsletter_id parameter"
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def support(self, **kwargs):
         return serve_template(template_name="support.html", title="Support")
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @addtoapi()
-    def status(self, *args, **kwargs):
+    async def status(self, *args, **kwargs):
         """ Get the current status of Tautulli.
 
             ```
@@ -7281,19 +7265,19 @@ class WebInterface(object):
                      }
             ```
         """
-        cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+        webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
         status = {'result': 'success', 'message': 'Ok'}
 
         if args or kwargs:
-            if not cherrypy.request.path_info == '/api/v2' and plexpy.AUTH_ENABLED:
-                cherrypy.request.config['auth.require'] = []
-                check_auth()
+            if not webstate.request.path_info == '/api/v2' and plexpy.AUTH_ENABLED:
+                webstate.request.auth_require = []
+                await webstate.run_blocking(check_auth)
 
             if 'database' in (args[:1] or kwargs.get('check')):
                 # quick_check on its own connection: a full
                 # integrity_check held the database lock for the
                 # duration of a whole-file scan while monitors polled
-                result = database.quick_check_cached()
+                result = await webstate.run_blocking(database.quick_check_cached)
                 status['integrity_check'] = result['quick_check'] if result else 'error'
                 if status['integrity_check'] == 'ok':
                     status['message'] = 'Database ok'
@@ -7303,8 +7287,8 @@ class WebInterface(object):
 
         return status
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @addtoapi()
     def server_status(self, *args, **kwargs):
         """ Get the current status of Tautulli's connection to the Plex server.
@@ -7323,13 +7307,13 @@ class WebInterface(object):
                      }
             ```
         """
-        cherrypy.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
+        webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
         status = {'result': 'success', 'connected': plexpy.PLEX_SERVER_UP}
 
         return status
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_exports_table")
     def get_export_list(self, section_id=None, user_id=None, rating_key=None, **kwargs):
@@ -7409,12 +7393,12 @@ class WebInterface(object):
                                                kwargs=kwargs)
 
         if result is None:
-            cherrypy.response.status = 500
+            webstate.response.status = 500
             return {'result': 'error', 'message': 'Failed to retrieve export data.'}
 
         return result
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def export_metadata_modal(self, section_id=None, user_id=None, rating_key=None,
                               media_type=None, sub_media_type=None,
@@ -7429,8 +7413,8 @@ class WebInterface(object):
                               media_type=media_type, sub_media_type=sub_media_type,
                               export_type=export_type, file_formats=file_formats)
 
-    @cherrypy.expose
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def get_export_fields(self, media_type=None, sub_media_type=None, **kwargs):
@@ -7463,9 +7447,9 @@ class WebInterface(object):
 
         return custom_fields
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def export_metadata(self, section_id=None, user_id=None, rating_key=None, file_format='csv',
@@ -7521,7 +7505,7 @@ class WebInterface(object):
         else:
             return {'result': 'error', 'message': result}
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def view_export(self, export_id=None, **kwargs):
         """ Download an exported metadata file
@@ -7561,13 +7545,13 @@ class WebInterface(object):
                 return '{style}<pre>{table}</pre>'.format(style=style, table=table)
 
             elif result['file_format'] == 'json':
-                return serve_file(filepath, name=result['filename'], content_type='application/json;charset=UTF-8')
+                return serve_file(filepath, content_type='application/json;charset=UTF-8')
 
             elif result['file_format'] == 'xml':
-                return serve_file(filepath, name=result['filename'], content_type='application/xml;charset=UTF-8')
+                return serve_file(filepath, content_type='application/xml;charset=UTF-8')
 
             elif result['file_format'] == 'm3u':
-                return serve_file(filepath, name=result['filename'], content_type='text/plain;charset=UTF-8')
+                return serve_file(filepath, content_type='text/plain;charset=UTF-8')
 
         else:
             if result and result.get('complete') == 0:
@@ -7578,10 +7562,10 @@ class WebInterface(object):
                 msg = 'Export file does not exist.'
             else:
                 msg = 'Invalid export_id provided.'
-            cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+            webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
             return json.dumps({'result': 'error', 'message': msg}).encode('utf-8')
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     @addtoapi()
     def download_export(self, export_id=None, **kwargs):
@@ -7615,8 +7599,7 @@ class WebInterface(object):
                 helpers.zipdir(dirpath, temp_zip)
                 temp_zip.close()
 
-                return serve_fileobj(buffer.getvalue(), content_type='application/zip',
-                                     disposition='attachment', name=zip_filename)
+                return serve_bytes(buffer.getvalue(), content_type='application/zip', name=zip_filename)
 
             else:
                 filepath = exporter.get_export_filepath(result['title'], result['timestamp'], result['filename'])
@@ -7631,12 +7614,12 @@ class WebInterface(object):
                 msg = 'Export file does not exist.'
             else:
                 msg = 'Invalid export_id provided.'
-            cherrypy.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
+            webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
             return json.dumps({'result': 'error', 'message': msg}).encode('utf-8')
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
     def delete_export(self, export_id=None, delete_all=False, **kwargs):
@@ -7668,7 +7651,7 @@ class WebInterface(object):
                 return {'result': 'error', 'message': 'Failed to delete export.'}
 
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth(member_of("admin"))
     def exporter_docs(self, **kwargs):
         return '<pre>' + exporter.build_export_docs() + '</pre>'

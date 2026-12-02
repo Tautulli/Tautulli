@@ -2,6 +2,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 import plexpy
 from plexpy import common
 from plexpy import datafactory
@@ -619,7 +621,7 @@ def test_history_guid_list_drops_the_query_of_each_guid(app_db, app_config, guid
     app_config.API_ENABLED = 1
     app_config.API_KEY = "a" * 32
 
-    out = API2()._api_run(apikey=app_config.API_KEY, cmd="get_history", guid=guid, grouping="0",
+    out = run_api(API2(), apikey=app_config.API_KEY, cmd="get_history", guid=guid, grouping="0",
                           include_activity="0")
 
     assert sorted(row["row_id"] for row in json.loads(out)["response"]["data"]["data"]) == rows

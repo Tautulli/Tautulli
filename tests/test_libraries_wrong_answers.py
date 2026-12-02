@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 from plexpy import libraries, pmsconnect, webserve
 from plexpy.api2 import API2
 
@@ -32,7 +34,7 @@ def test_media_info_answers_empty_for_an_unknown_section_id(app_db, app_config, 
     monkeypatch.setattr(pmsconnect.PmsConnect, "get_library_children_details",
                         lambda self, **kwargs: {"library_count": 1, "children_list": [CHILD]})
 
-    out = API2()._api_run(apikey=app_config.API_KEY, cmd="get_library_media_info", **params)
+    out = run_api(API2(), apikey=app_config.API_KEY, cmd="get_library_media_info", **params)
 
     assert len(json.loads(out)["response"]["data"]["data"]) == rows
 
@@ -69,7 +71,7 @@ def test_purge_answers_error_for_another_server_id(app_db, app_config, params, r
     app_db.action("INSERT INTO library_sections (server_id, section_id, section_name, section_type) "
                   "VALUES ('server', 1, 'Movies', 'movie')")
 
-    out = API2()._api_run(apikey=app_config.API_KEY, cmd="delete_all_library_history", **params)
+    out = run_api(API2(), apikey=app_config.API_KEY, cmd="delete_all_library_history", **params)
 
     assert json.loads(out)["response"]["result"] == result
     assert app_db.select_single("SELECT COUNT(*) AS n FROM session_history")["n"] == rows

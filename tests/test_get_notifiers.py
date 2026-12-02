@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.web_helpers import run_api
+
 from plexpy import notifiers
 from plexpy import webserve  # noqa: F401  (registers the handlers on API2)
 from plexpy.api2 import API2
@@ -40,7 +42,7 @@ def api(app_db, app_config):
 
     def run(**kwargs):
         api = API2()
-        out = json.loads(api._api_run(apikey=app_config.API_KEY, cmd="get_notifiers", **kwargs))
+        out = json.loads(run_api(api, apikey=app_config.API_KEY, cmd="get_notifiers", **kwargs))
         return api._api_response_code, [row["friendly_name"] for row in out["response"]["data"]]
     return run
 

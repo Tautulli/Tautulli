@@ -4,9 +4,9 @@ A request serving a cached image reads the file size for Content-Length,
 then reads the bytes. A file written in place could grow in between.
 """
 
+import asyncio
 import errno
 import os
-import threading
 from pathlib import Path
 
 import pytest
@@ -14,6 +14,7 @@ import pytest
 from plexpy import pmsconnect
 from plexpy import webserve
 from plexpy.api2 import API2
+from tests.web_helpers import run_api
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "data/interfaces/default"
 OLD = b"old image"
@@ -24,17 +25,21 @@ NEW = b"new image, longer than the old one"
 def cache(app_config, tmp_path, monkeypatch):
     app_config.CACHE_DIR = str(tmp_path)
     app_config.CACHE_IMAGES = 1
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", lambda self, **kwargs: (NEW, "image/png"))
+
+    async def get_image(self, client, **kwargs):
+        return NEW, "image/png"
+
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
     return tmp_path / "images"
 
 
-def fetch():
+async def fetch():
     # refresh skips the cached file and fetches the image again
-    return webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", refresh=True)
+    return await webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", refresh=True)
 
 
 def cached_file(cache):
-    fetch()
+    asyncio.run(fetch())
     (path,) = cache.iterdir()
     path.write_bytes(OLD)
     return path
@@ -42,48 +47,48 @@ def cached_file(cache):
 
 def test_cached_image_stays_whole_while_the_new_one_is_written(cache, monkeypatch):
     path = cached_file(cache)
-    real_open = webserve.open
+    real_temporary_file = webserve.tempfile.NamedTemporaryFile
     seen = []
 
-    def spying_open(file, mode="r", *args, **kwargs):
-        f = real_open(file, mode, *args, **kwargs)
-        if "w" in mode:
-            seen.append(path.read_bytes())
-        return f
+    def observing_tempfile(*args, **kwargs):
+        temp = real_temporary_file(*args, **kwargs)
+        seen.append(path.read_bytes())
+        return temp
 
-    monkeypatch.setattr(webserve, "open", spying_open)
+    monkeypatch.setattr(webserve.tempfile, "NamedTemporaryFile", observing_tempfile)
 
-    assert fetch() == NEW
+    assert asyncio.run(fetch()) == NEW
     assert seen == [OLD]
     assert path.read_bytes() == NEW
     assert list(cache.iterdir()) == [path]
 
 
 def test_concurrent_fetches_write_separate_temp_files(cache, monkeypatch):
-    # Two requests for one uncached image must not write into one temp file.
-    # The barrier holds both inside the fetch until both have arrived.
-    barrier = threading.Barrier(2, timeout=10)
+    async def fetch_concurrently():
+        arrived = 0
+        both_fetching = asyncio.Event()
 
-    def get_image(self, **kwargs):
-        barrier.wait()
-        return NEW, "image/png"
+        async def get_image(self, client, **kwargs):
+            nonlocal arrived
+            arrived += 1
+            if arrived == 2:
+                both_fetching.set()
+            await asyncio.wait_for(both_fetching.wait(), timeout=5)
+            return NEW, "image/png"
 
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", get_image)
-    real_open = webserve.open
+        monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
+        return await asyncio.gather(fetch(), fetch())
+
+    real_temporary_file = webserve.tempfile.NamedTemporaryFile
     written = []
 
-    def spying_open(file, mode="r", *args, **kwargs):
-        if "w" in mode:
-            written.append(file)
-        return real_open(file, mode, *args, **kwargs)
+    def observing_tempfile(*args, **kwargs):
+        temp = real_temporary_file(*args, **kwargs)
+        written.append(temp.name)
+        return temp
 
-    monkeypatch.setattr(webserve, "open", spying_open)
-    results = []
-    threads = [threading.Thread(target=lambda: results.append(fetch())) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    monkeypatch.setattr(webserve.tempfile, "NamedTemporaryFile", observing_tempfile)
+    results = asyncio.run(fetch_concurrently())
 
     assert results == [NEW, NEW]
     assert len(set(written)) == 2
@@ -103,7 +108,7 @@ def test_a_failed_swap_still_returns_the_image(cache, monkeypatch, error):
 
     monkeypatch.setattr(os, "replace", locked)
 
-    assert fetch() == NEW
+    assert asyncio.run(fetch()) == NEW
     assert path.read_bytes() == OLD
     assert list(cache.iterdir()) == [path]
 
@@ -113,7 +118,7 @@ def test_cached_image_is_served_with_its_content_type(cache, monkeypatch, img_fo
     served = []
     monkeypatch.setattr(webserve, "serve_file", lambda **kwargs: served.append(kwargs))
 
-    webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", img_format=img_format)
+    asyncio.run(webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", img_format=img_format))
 
     (kwargs,) = served
     assert kwargs["path"].endswith("." + img_format)
@@ -127,10 +132,11 @@ def test_refresh_false_serves_the_cached_image(cache, app_config, monkeypatch, r
     app_config.API_KEY = "a" * 32
 
     cached_file(cache)
-    assert API2()._api_run(apikey=app_config.API_KEY, cmd="pms_image_proxy",
-                           img="/library/metadata/1/thumb/2", refresh=refresh) == image
+    assert run_api(API2(), apikey=app_config.API_KEY, cmd="pms_image_proxy",
+                   img="/library/metadata/1/thumb/2", refresh=refresh) == image
     cached_file(cache)
-    assert webserve.WebInterface().pms_image_proxy(img="/library/metadata/1/thumb/2", refresh=refresh) == image
+    assert asyncio.run(webserve.WebInterface().pms_image_proxy(img="/library/metadata/1/thumb/2",
+                                                              refresh=refresh)) == image
 
 
 @pytest.mark.parametrize("template, call", [
@@ -151,11 +157,11 @@ def fetched(app_config, tmp_path, monkeypatch):
     app_config.CACHE_IMAGES = 0
     calls = []
 
-    def get_image(self, **kwargs):
+    async def get_image(self, client, **kwargs):
         calls.append(kwargs["img"])
         return NEW, "image/png"
 
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", get_image)
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
     return calls
 
 
@@ -176,7 +182,7 @@ def fetched(app_config, tmp_path, monkeypatch):
     "/library/partsx/1/indexes",
 ])
 def test_bad_image_path_is_not_fetched(fetched, img):
-    assert webserve.WebInterface().real_pms_image_proxy(img=img) is None
+    assert asyncio.run(webserve.WebInterface().real_pms_image_proxy(img=img)) is None
     assert fetched == []
 
 
@@ -190,5 +196,5 @@ def test_bad_image_path_is_not_fetched(fetched, img):
     ("/playlists/1/composite/2", "/playlists/1/composite/2"),
 ])
 def test_good_image_path_is_fetched(fetched, img, sent):
-    assert webserve.WebInterface().real_pms_image_proxy(img=img) == NEW
+    assert asyncio.run(webserve.WebInterface().real_pms_image_proxy(img=img)) == NEW
     assert fetched == [sent]

@@ -22,6 +22,8 @@ import time
 from urllib.parse import quote, quote_plus, urlencode
 from xml.dom.minidom import Node
 
+import httpx
+
 import plexpy
 from plexpy import activity_processor
 from plexpy import common
@@ -3119,7 +3121,24 @@ class PmsConnect(object):
                                 blur { the image blur 0-100 }
         Output: array
         """
+        uri = self._image_uri(img, width, height, opacity, background, blur, img_format, clip, refresh)
+        if uri:
+            return self.request_handler.make_request(uri=uri, request_type='GET', return_type=True)
 
+    async def get_image_async(self, client, img=None, width=1000, height=1500, opacity=None, background=None,
+                              blur=None, img_format='png', clip=False, refresh=False):
+        uri = self._image_uri(img, width, height, opacity, background, blur, img_format, clip, refresh)
+        if not uri:
+            return
+
+        try:
+            result = await client.get(self.request_handler, uri)
+        except (httpx.HTTPError, httpx.InvalidURL):
+            return
+        if result.status_code in (200, 201) and result.headers.get('Content-Type'):
+            return result.content, result.headers['Content-Type']
+
+    def _image_uri(self, img, width, height, opacity, background, blur, img_format, clip, refresh):
         width = width or 1000
         height = height or 1500
 
@@ -3155,15 +3174,7 @@ class PmsConnect(object):
             if blur:
                 params['blur'] = blur
 
-            uri = '/photo/:/transcode?%s' % urlencode(params)
-            result = self.request_handler.make_request(uri=uri,
-                                                       request_type='GET',
-                                                       return_type=True)
-
-            if result is None:
-                return
-            else:
-                return result[0], result[1]
+            return '/photo/:/transcode?%s' % urlencode(params)
 
         else:
             logger.error("Tautulli Pmsconnect :: Image proxy queried but no input received.")

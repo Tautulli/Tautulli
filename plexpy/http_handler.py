@@ -15,15 +15,18 @@
 #  You should have received a copy of the GNU General Public License
 #  along with PlexPy.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 from http.cookiejar import DefaultCookiePolicy
 from multiprocessing.dummy import Pool as ThreadPool
 from urllib.parse import urljoin
 
+import httpx
 import requests
 import requests.adapters
 import urllib3
 
 import plexpy
+from plexpy.async_http import AsyncHTTPClient
 from plexpy import helpers
 from plexpy import logger
 
@@ -37,6 +40,35 @@ _session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
 _adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=25)
 _session.mount('http://', _adapter)
 _session.mount('https://', _adapter)
+
+
+class AsyncPlexClient:
+    """Pool outbound Plex connections for one ASGI application lifetime."""
+
+    def __init__(self):
+        self._http = AsyncHTTPClient()
+
+    async def aclose(self):
+        await self._http.aclose()
+
+    async def get(self, handler, uri):
+        urls = handler._request_urls(uri)
+        timeout = httpx.Timeout(handler._default_timeout, pool=None)
+
+        def fetch(url):
+            return self._http.request('GET', url, headers=handler.headers, timeout=timeout,
+                                      verify=handler.ssl_verify, follow_redirects=True)
+
+        if len(urls) == 1:
+            return await fetch(urls[0])
+
+        tasks = [asyncio.create_task(fetch(url)) for url in urls]
+        try:
+            return await next(iter(asyncio.as_completed(tasks)))
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class HTTPHandler(object):
@@ -93,6 +125,9 @@ class HTTPHandler(object):
         self.request_kwargs = {}
         self.request_headers = self.headers
 
+    def _request_urls(self, uri):
+        return [urljoin(str(url), str(uri)) for url in self.urls]
+
     def make_request(self,
                      uri=None,
                      headers=None,
@@ -128,7 +163,7 @@ class HTTPHandler(object):
             return None
 
         if uri:
-            request_urls = [urljoin(str(url), self.uri) for url in self.urls]
+            request_urls = self._request_urls(self.uri)
 
             # Build the headers per request instead of mutating the
             # handler's base headers (no_token would otherwise remove the

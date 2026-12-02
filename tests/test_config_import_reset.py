@@ -3,6 +3,8 @@ import threading
 
 import pytest
 
+from tests.web_helpers import run_api
+
 import plexpy
 import plexpy.config as config_module
 from plexpy import webserve
@@ -109,7 +111,7 @@ def wait_for_import():
 
 
 def test_api_import_runs_the_import(no_import, app_config, tmp_path):
-    out = API2()._api_run(apikey=app_config.API_KEY, cmd="import_config", config_path=config_file(tmp_path, "Api"))
+    out = run_api(API2(), apikey=app_config.API_KEY, cmd="import_config", config_path=config_file(tmp_path, "Api"))
     wait_for_import()
 
     assert json.loads(out)["response"]["result"] == "success"
@@ -120,7 +122,7 @@ def test_api_import_runs_the_import(no_import, app_config, tmp_path):
 
 def test_web_import_after_an_api_import_imports_its_own_file(no_import, app_config, tmp_path, monkeypatch):
     monkeypatch.setattr(webserve.WebInterface, "do_state_change", lambda self, *args, **kwargs: "state changed")
-    API2()._api_run(apikey=app_config.API_KEY, cmd="import_config", config_path=config_file(tmp_path, "Api"))
+    run_api(API2(), apikey=app_config.API_KEY, cmd="import_config", config_path=config_file(tmp_path, "Api"))
     wait_for_import()
 
     web = webserve.WebInterface()

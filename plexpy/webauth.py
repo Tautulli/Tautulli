@@ -16,15 +16,12 @@
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
 
-# https://github.com/cherrypy/tools/blob/master/AuthenticationAndAccessRestrictions
-# Form based authentication for CherryPy. Requires the
-# Session tool to be loaded.
 
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 from urllib.parse import quote, unquote
 
-import cherrypy
+from plexpy import webstate
 from hashing_passwords import check_hash
 import jwt
 
@@ -32,17 +29,9 @@ import plexpy
 from plexpy import logger
 from plexpy.database import MonitorDatabase
 from plexpy.helpers import hash_pms_uuid, timestamp
-from plexpy.session import generate_csrf_token
 from plexpy.users import Users, refresh_users
 from plexpy.plextv import PlexTV
 
-# Monkey patch SameSite support into cookies.
-# https://stackoverflow.com/a/50813092
-try:
-    from http.cookies import Morsel
-except ImportError:
-    from Cookie import Morsel
-Morsel._reserved[str('samesite')] = str('SameSite')
 
 JWT_ALGORITHM = 'HS256'
 JWT_COOKIE_NAME = 'tautulli_token_'
@@ -152,7 +141,7 @@ def jwt_cookie_name():
 
 def get_jwt_token():
     jwt_cookie = jwt_cookie_name()
-    jwt_token = cherrypy.request.cookie.get(jwt_cookie)
+    jwt_token = webstate.request.cookie.get(jwt_cookie)
 
     if jwt_token:
         return jwt_token.value
@@ -176,58 +165,44 @@ def check_jwt_token():
 
 
 def check_auth(*args, **kwargs):
-    """A tool that looks in config for 'auth.require'. If found and it
-    is not None, a login is required and the entry is evaluated as a list of
-    conditions that the user must fulfill"""
-    conditions = cherrypy.request.config.get('auth.require', None)
+    """Require a logged-in user that satisfies the current route conditions."""
+    conditions = webstate.request.auth_require
     if conditions is not None:
         payload = check_jwt_token()
 
         if payload:
-            cherrypy.request.login = payload
+            webstate.request.login = payload
 
             for condition in conditions:
                 # A condition is just a callable that returns true or false
                 if not condition():
-                    raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT)
+                    raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
         else:
-            if cherrypy.request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-                raise cherrypy.HTTPError(401)
+            if webstate.request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                raise webstate.HTTPError(401)
             
-            redirect_uri = cherrypy.request.path_info
+            redirect_uri = webstate.request.path_info
             if redirect_uri:
                 redirect_uri = '?redirect_uri=' + quote(redirect_uri)
 
-            raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + "auth/logout" + redirect_uri)
+            raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + "auth/logout" + redirect_uri)
 
 
 def requireAuth(*conditions):
-    """A decorator that appends conditions to the auth.require config
-    variable."""
-    def decorate(f):
-        if not hasattr(f, '_cp_config'):
-            f._cp_config = dict()
-        if 'auth.require' not in f._cp_config:
-            f._cp_config['auth.require'] = []
-        f._cp_config['auth.require'].extend(conditions)
-        return f
+    """Attach required login conditions to a web handler."""
+    def decorate(handler):
+        handler.auth_require = conditions
+        return handler
     return decorate
 
 
-# Conditions are callables that return True
-# if the user fulfills the conditions they define, False otherwise
-#
-# They can access the current username as cherrypy.request.login
-#
-# Define those at will however suits the application.
-
 def member_of(user_group):
-    return lambda: cherrypy.request.login and cherrypy.request.login['user_group'] == user_group
+    return lambda: webstate.request.login and webstate.request.login['user_group'] == user_group
 
 
 def name_is(user_name):
-    return lambda: cherrypy.request.login and cherrypy.request.login['user'] == user_name
+    return lambda: webstate.request.login and webstate.request.login['user'] == user_name
 
 
 # These might be handy
@@ -282,24 +257,24 @@ def check_rate_limit(ip_address):
 
 
 def check_csrf_token():
-    if cherrypy.request.path_info.startswith('/api'):
+    if webstate.request.path_info.startswith('/api'):
         return
 
     if (
-        cherrypy.request.path_info.startswith('/auth/signin')
-        and (apikey := cherrypy.request.headers.get('X-Api-Key'))
+        webstate.request.path_info.startswith('/auth/signin')
+        and (apikey := webstate.request.headers.get('X-Api-Key'))
         and compare_digest(apikey, plexpy.CONFIG.API_KEY)
     ):
         return
 
-    if cherrypy.request.method not in ('POST', 'PUT', 'DELETE'):
+    if webstate.request.method not in ('POST', 'PUT', 'DELETE'):
         return
 
-    session_token = cherrypy.session.get('_csrf_token')
-    header_token = cherrypy.request.headers.get('X-CSRF-Token')
+    session_token = webstate.request.session.get_token()
+    header_token = webstate.request.headers.get('X-CSRF-Token')
     if not session_token or not header_token or not compare_digest(session_token, header_token):
-        logger.error("Tautulli WebAuth :: CSRF token validation failed for %s", cherrypy.request.path_info)
-        raise cherrypy.HTTPError(403)
+        logger.error("Tautulli WebAuth :: CSRF token validation failed for %s", webstate.request.path_info)
+        raise webstate.HTTPError(403)
 
 
 # Controller to provide login and logout actions
@@ -309,16 +284,16 @@ class AuthController(object):
     def check_auth_enabled(self):
         if not plexpy.CONFIG.HTTP_BASIC_AUTH and plexpy.CONFIG.HTTP_PASSWORD:
             return
-        raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT)
+        raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
     def on_login(self, username=None, user_id=None, user_group=None, success=False, oauth=False,
                  expiry=None, jwt_token=None):
         """Called on successful login"""
 
         # Save login to the database
-        ip_address = cherrypy.request.remote.ip
-        host = cherrypy.request.base
-        user_agent = cherrypy.request.headers.get('User-Agent')
+        ip_address = webstate.request.remote.ip
+        host = webstate.request.base
+        user_agent = webstate.request.headers.get('User-Agent')
 
         Users().set_user_login(user_id=user_id,
                                user=username,
@@ -345,24 +320,20 @@ class AuthController(object):
 
     def get_loginform(self, redirect_uri=''):
         from plexpy.webserve import serve_template
-        # The lock is released once at request end; never double-acquire
-        # (serve_template's CSRF helper also acquires)
-        if not cherrypy.session.locked:
-            cherrypy.session.acquire_lock()
-        cherrypy.session['_csrf_token'] = generate_csrf_token()
+        webstate.request.session.rotate_token()
         return serve_template(template_name="login.html", title="Login", redirect_uri=unquote(redirect_uri))
 
-    @cherrypy.expose
+    @webstate.expose
     def index(self, *args, **kwargs):
-        raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + "auth/login")
+        raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + "auth/login")
 
-    @cherrypy.expose
+    @webstate.expose
     def login(self, redirect_uri='', *args, **kwargs):
         self.check_auth_enabled()
 
         return self.get_loginform(redirect_uri=redirect_uri)
 
-    @cherrypy.expose
+    @webstate.expose
     def logout(self, redirect_uri='', *args, **kwargs):
         self.check_auth_enabled()
 
@@ -372,35 +343,35 @@ class AuthController(object):
                            user_group=payload['user_group'])
 
         jwt_cookie = jwt_cookie_name()
-        cherrypy.response.cookie[jwt_cookie] = ''
-        cherrypy.response.cookie[jwt_cookie]['max-age'] = 0
-        cherrypy.response.cookie[jwt_cookie]['path'] = plexpy.HTTP_ROOT.rstrip('/') or '/'
+        webstate.response.cookie[jwt_cookie] = ''
+        webstate.response.cookie[jwt_cookie]['max-age'] = 0
+        webstate.response.cookie[jwt_cookie]['path'] = plexpy.HTTP_ROOT.rstrip('/') or '/'
 
         if plexpy.HTTP_ROOT != '/':
             # Also expire the JWT on the root path
-            cherrypy.response.headers['Set-Cookie'] = jwt_cookie + '=""; max-age=0; path=/'
+            webstate.response.headers['Set-Cookie'] = jwt_cookie + '=""; max-age=0; path=/'
 
-        cherrypy.request.login = None
-        cherrypy.lib.sessions.expire()
+        webstate.request.login = None
+        webstate.request.session.expire()
 
         if redirect_uri:
             redirect_uri = '?redirect_uri=' + redirect_uri
 
-        raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + "auth/login" + redirect_uri)
+        raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + "auth/login" + redirect_uri)
 
-    @cherrypy.expose
-    @cherrypy.tools.allow(methods=['POST'])
-    @cherrypy.tools.json_out()
+    @webstate.expose
+    @webstate.post_only
+    @webstate.json_out
     def signin(self, username=None, password=None, token=None, remember_me='0', admin_login='0', *args, **kwargs):
-        ip_address = cherrypy.request.remote.ip
+        ip_address = webstate.request.remote.ip
         rate_limit = check_rate_limit(ip_address)
 
         if rate_limit:
             logger.debug("Tautulli WebAuth :: Too many incorrect login attempts from '%s'." % ip_address,
                          extra={'keep_ip': bool(plexpy.CONFIG.LOG_LOGIN_IP)})
             error_message = {'status': 'error', 'message': 'Too many login attempts.'}
-            cherrypy.response.status = 429
-            cherrypy.response.headers['Retry-After'] = rate_limit
+            webstate.response.status = 429
+            webstate.response.headers['Retry-After'] = str(rate_limit)
             return error_message
 
         error_message = {'status': 'error', 'message': 'Invalid credentials.'}
@@ -433,24 +404,22 @@ class AuthController(object):
                           jwt_token=jwt_token)
 
             jwt_cookie = jwt_cookie_name()
-            cherrypy.response.cookie[jwt_cookie] = jwt_token
-            cherrypy.response.cookie[jwt_cookie]['max-age'] = int(time_delta.total_seconds())
-            cherrypy.response.cookie[jwt_cookie]['path'] = plexpy.HTTP_ROOT.rstrip('/') or '/'
-            cherrypy.response.cookie[jwt_cookie]['httponly'] = True
-            cherrypy.response.cookie[jwt_cookie]['samesite'] = 'lax'
+            webstate.response.cookie[jwt_cookie] = jwt_token
+            webstate.response.cookie[jwt_cookie]['max-age'] = int(time_delta.total_seconds())
+            webstate.response.cookie[jwt_cookie]['path'] = plexpy.HTTP_ROOT.rstrip('/') or '/'
+            webstate.response.cookie[jwt_cookie]['httponly'] = True
+            webstate.response.cookie[jwt_cookie]['samesite'] = 'lax'
 
-            if not cherrypy.session.locked:
-                cherrypy.session.acquire_lock()
-            cherrypy.session['_csrf_token'] = generate_csrf_token()
-            cherrypy.request.login = payload
-            cherrypy.response.status = 200
+            webstate.request.session.rotate_token()
+            webstate.request.login = payload
+            webstate.response.status = 200
             return {'status': 'success', 'token': jwt_token, 'uuid': hash_pms_uuid()}
 
         elif token:
             self.on_login(username='Plex OAuth', oauth=True)
             logger.warn("Tautulli WebAuth :: Invalid Plex OAuth login attempt from IP '%s'." % ip_address,
                         extra={'keep_ip': bool(plexpy.CONFIG.LOG_LOGIN_IP)})
-            cherrypy.response.status = 401
+            webstate.response.status = 401
             return error_message
 
         else:
@@ -459,14 +428,14 @@ class AuthController(object):
             login_type = 'admin' if admin_login == '1' else 'user'
             logger.warn("Tautulli WebAuth :: Invalid %s login attempt from %r at IP '%s'." % (login_type, username, ip_address),
                         extra={'keep_ip': bool(plexpy.CONFIG.LOG_LOGIN_IP)})
-            cherrypy.response.status = 401
+            webstate.response.status = 401
             return error_message
 
-    @cherrypy.expose
+    @webstate.expose
     @requireAuth()
     def redirect(self, redirect_uri='', *args, **kwargs):
         root = plexpy.HTTP_ROOT.rstrip('/')
         if redirect_uri.startswith(root):
             redirect_uri = redirect_uri[len(root):]
         redirect_uri = redirect_uri.replace('\\', '/')
-        raise cherrypy.HTTPRedirect(plexpy.HTTP_ROOT + redirect_uri.strip('/ \t\r\n'))
+        raise webstate.HTTPRedirect(plexpy.HTTP_ROOT + redirect_uri.strip('/ \t\r\n'))

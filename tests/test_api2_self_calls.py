@@ -9,14 +9,20 @@ import inspect
 import json
 import textwrap
 
-import cherrypy
+from plexpy import webstate
 import pytest
+
+from tests.web_helpers import run_api
 
 from plexpy import plextv, pmsconnect
 from plexpy import webserve  # noqa: F401  (registers the handlers on API2)
 from plexpy.api2 import API2
 
 URL = "http://img.invalid/avatar.png"
+
+
+async def get_image(self, client, **kwargs):
+    return b"image", "image/png"
 
 
 @pytest.fixture
@@ -27,14 +33,14 @@ def api(app_db, app_config, tmp_path):
     app_config.CACHE_IMAGES = 0
 
     def run(**kwargs):
-        out = API2()._api_run(apikey=app_config.API_KEY, **kwargs)
-        return cherrypy.response.status, out
+        out = run_api(API2(), apikey=app_config.API_KEY, **kwargs)
+        return webstate.response.status, out
     return run
 
 
 def test_image_proxy_serves_a_stored_http_image(api, app_db, monkeypatch):
     app_db.upsert("users", {"user_id": 1}, {"username": "u", "thumb": URL})
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", lambda self, **kwargs: (b"image", "image/png"))
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
 
     assert api(cmd="pms_image_proxy", img=URL) == (200, b"image")
 
@@ -42,12 +48,12 @@ def test_image_proxy_serves_a_stored_http_image(api, app_db, monkeypatch):
 def test_image_proxy_serves_the_fallback_image(api, monkeypatch):
     requests = []
 
-    def get_image(self, **kwargs):
+    async def get_image(self, client, **kwargs):
         requests.append(kwargs)
         if kwargs["img"] == "/library/metadata/6/thumb":
             return b"fallback", "image/png"
 
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", get_image)
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
 
     assert api(cmd="pms_image_proxy", img="/library/metadata/5/thumb", fallback="/library/metadata/6/thumb",
                width="300", img_format="jpg", refresh="1", clip="1") == (200, b"fallback")
@@ -58,7 +64,7 @@ def test_image_proxy_serves_the_fallback_image(api, monkeypatch):
 
 @pytest.mark.parametrize("return_hash", ["0", "false", "no"])
 def test_image_proxy_with_return_hash_off_serves_the_image(api, monkeypatch, return_hash):
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image", lambda self, **kwargs: (b"image", "image/png"))
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
 
     assert api(cmd="pms_image_proxy", img="/library/metadata/5/thumb", return_hash=return_hash) == (200, b"image")
 

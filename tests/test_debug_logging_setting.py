@@ -2,13 +2,12 @@
 
 import re
 
-import cherrypy
 import pytest
 
 import plexpy
 from plexpy import activity_pinger, libraries, logger, plextv, users, webserve, webstart
-from tests.test_removed_handlers import app, request  # noqa: F401
-from tests.test_static_files import static_config  # noqa: F401
+from tests.test_removed_handlers import app  # noqa: F401
+from tests.web_helpers import request
 
 
 @pytest.fixture

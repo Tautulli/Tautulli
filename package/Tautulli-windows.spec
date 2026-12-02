@@ -1,9 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import sys
+from pathlib import Path
 sys.modules['FixTk'] = None
 
 block_cipher = None
+vendor_root = Path(SPEC).parent.parent / 'lib'
+vendor_licenses = [(str(path), 'licenses/' + path.parent.name)
+                   for path in vendor_root.glob('*/LICENSE*') if path.is_file()]
 
 analysis = Analysis(
     ['..\\Tautulli.py'],
@@ -15,9 +19,15 @@ analysis = Analysis(
         ('..\\branch.txt', '.'),
         ('..\\version.txt', '.'),
         ('..\\lib\\ipwhois\\data', 'data')
-    ],
+    ] + vendor_licenses,
     excludes=['FixTk', 'tcl', 'tk', '_tkinter', 'tkinter', 'Tkinter'],
-    hiddenimports=['pkg_resources.py2_warn', 'cheroot.ssl', 'cheroot.ssl.builtin'],
+    hiddenimports=[
+        'pkg_resources.py2_warn',
+        'anyio._backends._asyncio',
+        'uvicorn.lifespan.on',
+        'uvicorn.loops.asyncio',
+        'uvicorn.protocols.http.h11_impl',
+    ],
     cipher=block_cipher
 )
 pyz = PYZ(

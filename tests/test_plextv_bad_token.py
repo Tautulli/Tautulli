@@ -106,9 +106,9 @@ def test_check_token_clears_flag_after_a_good_ping(env):
 
 
 def test_check_pms_token_answers_401_for_a_bad_token(env, monkeypatch):
-    import cherrypy
+    from plexpy import webstate
     env.status = 401
-    monkeypatch.setattr(cherrypy.response, "status", 200, raising=False)
+    monkeypatch.setattr(webstate.response, "status", 200, raising=False)
     webserve.WebInterface().check_pms_token()
-    assert cherrypy.response.status == 401
+    assert webstate.response.status == 401
     assert plexpy.PLEXTV_BAD_TOKEN == BAD

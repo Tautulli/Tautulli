@@ -11,6 +11,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 from plexpy import graphs, libraries
 from plexpy import webserve  # noqa: F401  (registers the handlers on API2)
 from plexpy.api2 import API2
@@ -87,7 +89,7 @@ def test_graph_user_list_with_a_bad_id_matches_no_play(app_db, app_config, user_
     app_config.API_ENABLED = 1
     app_config.API_KEY = "a" * 32
 
-    out = API2()._api_run(apikey=app_config.API_KEY, cmd="get_plays_by_top_10_users",
+    out = run_api(API2(), apikey=app_config.API_KEY, cmd="get_plays_by_top_10_users",
                           time_range="36500", user_id=user_id)
 
     assert json.loads(out)["response"]["data"]["categories"] == users

@@ -16,10 +16,14 @@
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
 import collections
+from collections.abc import Mapping
 from http.cookiejar import DefaultCookiePolicy
+import ssl
+from urllib.parse import urlencode
 from xml.dom import minidom
 
 from bs4 import BeautifulSoup
+import httpx
 import requests
 from requests.packages import urllib3
 
@@ -171,7 +175,7 @@ def request_response2(url, method="get", auto_raise=True,
     request_method = getattr(_session, method.lower())
 
     response = None
-    err_msg = http_err = req_msg = None
+    err_msg = req_msg = None
 
     try:
         with lock:
@@ -203,16 +207,7 @@ def request_response2(url, method="get", auto_raise=True,
 
     except requests.HTTPError as e:
         if e.response is not None:
-            if e.response.status_code >= 500:
-                http_err = "[{e.response.status_code}] {e.response.reason} (remote server error).".format(e=e)
-
-            elif e.response.status_code >= 400:
-                http_err = "[{e.response.status_code}] {e.response.reason} (local client error).".format(e=e)
-
-            else:
-                http_err = "Unknown HTTP error."
-
-            err_msg = "Request raised a HTTP error: {}".format(http_err)
+            err_msg = _response_error(e.response.status_code, e.response.reason)
 
             if plexpy.VERBOSE:
                 req_msg = server_message(e.response, return_msg=True)
@@ -224,6 +219,110 @@ def request_response2(url, method="get", auto_raise=True,
         err_msg = "Request raised an exception: {}".format(e)
 
     return response, err_msg, req_msg
+
+
+def _response_error(status_code, reason):
+    if status_code < 400:
+        return "Request raised a HTTP error: Unknown HTTP error."
+    cause = "remote server error" if status_code >= 500 else "local client error"
+    return f"Request raised a HTTP error: [{status_code}] {reason} ({cause})."
+
+
+def _encode_parameters(values):
+    if isinstance(values, bytes):
+        return values
+    if isinstance(values, str):
+        return values.encode('utf-8')
+
+    pairs = []
+    for key, value in values.items() if isinstance(values, Mapping) else values:
+        items = value if isinstance(value, (tuple, list)) else (value,)
+        pairs.extend((key, item) for item in items if item is not None)
+    return urlencode(pairs).encode('ascii')
+
+
+async def request_response2_async(client, url, method="get", auto_raise=True,
+                                  whitelist_status_code=None, *, verify=None,
+                                  timeout=DEFAULT_TIMEOUT, allow_redirects=None, params=None, data=None, **kwargs):
+    """Return an HTTPX response, error message and optional diagnostic body.
+
+    The caller supplies its workload's bounded AsyncHTTPClient. Multipart
+    uploads must provide in-memory file contents or prepare them asynchronously
+    before sending.
+    """
+    verify = bool(plexpy.CONFIG.VERIFY_SSL_CERT) if verify is None else verify
+    method = method.upper()
+    follow_redirects = method != 'HEAD' if allow_redirects is None else allow_redirects
+    if isinstance(timeout, tuple):
+        connect, read = timeout
+        timeout = httpx.Timeout(read, connect=connect, pool=None)
+    else:
+        timeout = httpx.Timeout(timeout, pool=None)
+
+    if data and not kwargs.get('files'):
+        # HTTPX converts bytes and booleans in form fields differently. Encode
+        # the fields before handing them over so integrations retain their wire format.
+        if not isinstance(data, (bytes, str)):
+            headers = httpx.Headers(kwargs.pop('headers', None))
+            headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
+            kwargs['headers'] = headers
+        kwargs['content'] = _encode_parameters(data)
+        data = None
+
+    try:
+        if params:
+            url = httpx.URL(url)
+            # Keep existing query fields as well as newly supplied parameters.
+            query = _encode_parameters(params)
+            if query:
+                url = url.copy_with(query=b'&'.join(filter(None, (url.query, query))))
+        response = await client.request(method, url, verify=verify, timeout=timeout,
+                                        follow_redirects=follow_redirects, data=data, **kwargs)
+    except httpx.TimeoutException:
+        return None, "Request to the remote host timed out.", None
+    except httpx.ConnectError as exc:
+        cause = exc.__cause__
+        while cause is not None and not isinstance(cause, ssl.SSLError):
+            cause = cause.__cause__
+        if cause is not None:
+            if verify:
+                return None, "Unable to connect to remote host because of a SSL error.", None
+            error = "Unable to connect to remote host because of a SSL error, with certificate verification turned off"
+            return None, f"{error}: {exc}", None
+        return None, "Unable to connect to remote host. Check if the remote host is up and running.", None
+    except (httpx.RequestError, httpx.InvalidURL) as exc:
+        return None, f"Request raised an exception: {exc}", None
+
+    if isinstance(whitelist_status_code, int):
+        whitelist_status_code = (whitelist_status_code,)
+    if auto_raise and response.is_error and response.status_code not in (whitelist_status_code or ()):
+        message = _response_error(response.status_code, response.reason_phrase)
+        details = server_message(response, return_msg=True) if plexpy.VERBOSE else None
+        return response, message, details
+    return response, None, None
+
+
+async def _request_response_async(client, url, **kwargs):
+    response, error, details = await request_response2_async(client, url, **kwargs)
+    if error is not None:
+        logger.error("%s", error)
+        if details:
+            logger.debug("Server responded with message: %s", details)
+        return None
+    return response
+
+
+async def request_json_async(client, url, *, validator=None, **kwargs):
+    """Send an asynchronous request and decode a successful JSON response."""
+    response = await _request_response_async(client, url, **kwargs)
+    return _response_json(response, validator)
+
+
+async def request_content_async(client, url, **kwargs):
+    """Send an asynchronous request and return its successful response body."""
+    response = await _request_response_async(client, url, **kwargs)
+    if response is not None:
+        return response.content
 
 
 def request_soup(url, **kwargs):
@@ -262,7 +361,10 @@ def request_json(url, **kwargs):
 
     validator = kwargs.pop("validator", None)
     response = request_response(url, **kwargs)
+    return _response_json(response, validator)
 
+
+def _response_json(response, validator):
     if response is not None:
         try:
             result = response.json()

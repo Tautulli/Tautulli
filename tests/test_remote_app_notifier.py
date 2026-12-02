@@ -4,6 +4,7 @@ import types
 
 import pytest
 
+from plexpy import webstate
 import plexpy
 from plexpy import api2, mobile_app, notifiers, webserve
 
@@ -134,7 +135,7 @@ def test_device_table_flags_a_device_without_a_push_token(app_db, app_config, mo
     monkeypatch.setattr(webserve, 'get_session_info', dict)
     monkeypatch.setattr(webserve, 'get_session_csrf_token', lambda: '')
     monkeypatch.setattr(webserve.helpers, 'pms_name', lambda: '')
-    monkeypatch.setattr(webserve.cherrypy.response, 'headers', {}, raising=False)
+    monkeypatch.setattr(webstate.response, 'headers', {}, raising=False)
 
     page = webserve.serve_template('mobile_devices_table.html', devices_list=mobile_app.get_mobile_devices())
 

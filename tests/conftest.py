@@ -29,7 +29,7 @@ def quiet_logger():
 
 
 @pytest.fixture(autouse=True)
-def no_network(monkeypatch):
+def no_network(web_request, monkeypatch):
     import socket
 
     def blocked_connect(*args, **kwargs):
@@ -76,3 +76,13 @@ def app_db(tmp_path, app_config, monkeypatch):
     plexpy.dbcheck()
 
     yield plexpy.database.MonitorDatabase()
+
+
+@pytest.fixture(autouse=True)
+def web_request():
+    from plexpy import webstate
+    from plexpy.webapp import _Session, _Sessions
+
+    state = webstate.RequestState(session=_Session(_Sessions("tautulli_session"), None))
+    with webstate.request_context(state):
+        yield

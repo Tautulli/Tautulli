@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib
 import argparse
 from datetime import datetime
 import locale
+from pathlib import Path
 import platformdirs
 import signal
 import shutil
@@ -273,7 +274,7 @@ def main():
     else:
         plexpy.HTTP_PORT = int(plexpy.CONFIG.HTTP_PORT)
 
-    # Try to start the server. Will exit here is address is already in use.
+    # Wait for the listener to start before setting up the system tray or opening the browser.
     webstart.start()
 
     if common.PLATFORM == 'Windows':
@@ -310,34 +311,55 @@ def main():
         wait()
 
 
+def _source_mtimes():
+    root = Path(plexpy.PROG_DIR)
+    paths = [Path(plexpy.FULL_PATH), *(root / 'plexpy').glob('*.py')]
+    mtimes = {}
+    for path in paths:
+        try:
+            mtimes[path] = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
+    return mtimes
+
+
 def wait():
     logger.info("Tautulli is ready!")
+    source_mtimes = _source_mtimes() if plexpy.DEV else None
 
-    # Wait endlessly for a signal to happen
+    # Wait for a request from the web UI, system tray, or development watcher.
     while True:
         if not plexpy.SIGNAL:
             try:
                 time.sleep(1)
             except KeyboardInterrupt:
                 plexpy.SIGNAL = 'shutdown'
+            if plexpy.DEV and not plexpy.SIGNAL and _source_mtimes() != source_mtimes:
+                logger.info('Tautulli source files changed. Restarting...')
+                plexpy.SIGNAL = 'restart'
+
+        pending_signal = plexpy.SIGNAL
+        if not pending_signal:
+            continue
+        plexpy.SIGNAL = None
+        logger.info('Received signal: %s', pending_signal)
+
+        if pending_signal == 'restart-web':
+            webstart.stop()
+            webstart.start()
+        elif pending_signal == 'shutdown':
+            plexpy.shutdown()
+        elif pending_signal == 'restart':
+            plexpy.shutdown(restart=True)
+        elif pending_signal == 'checkout':
+            plexpy.shutdown(restart=True, checkout=True)
+        elif pending_signal == 'reset':
+            plexpy.shutdown(restart=True, reset=True)
+        elif pending_signal == 'update':
+            plexpy.shutdown(restart=True, update=True)
         else:
-            logger.info('Received signal: %s', plexpy.SIGNAL)
-
-            if plexpy.SIGNAL == 'shutdown':
-                plexpy.shutdown()
-            elif plexpy.SIGNAL == 'restart':
-                plexpy.shutdown(restart=True)
-            elif plexpy.SIGNAL == 'checkout':
-                plexpy.shutdown(restart=True, checkout=True)
-            elif plexpy.SIGNAL == 'reset':
-                plexpy.shutdown(restart=True, reset=True)
-            elif plexpy.SIGNAL == 'update':
-                plexpy.shutdown(restart=True, update=True)
-            else:
-                logger.error('Unknown signal. Shutting down...')
-                plexpy.shutdown()
-
-            plexpy.SIGNAL = None
+            logger.error('Unknown signal. Shutting down...')
+            plexpy.shutdown()
 
 
 if __name__ == "__main__":

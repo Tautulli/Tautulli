@@ -7,6 +7,8 @@ import json
 
 import pytest
 
+from tests.web_helpers import run_api
+
 from plexpy import webserve  # noqa: F401  (registers the handlers on API2)
 from plexpy.api2 import API2
 
@@ -19,7 +21,7 @@ def api(app_db, app_config):
         app_db.action("INSERT INTO tvmaze_lookup (rating_key, tvmaze_id) VALUES (?, ?)", [key, key])
 
     def run(**kwargs):
-        out = API2()._api_run(apikey=app_config.API_KEY, cmd="delete_lookup_info", **kwargs)
+        out = run_api(API2(), apikey=app_config.API_KEY, cmd="delete_lookup_info", **kwargs)
         return json.loads(out)["response"]["result"]
     return run
 
