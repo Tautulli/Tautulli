@@ -13,7 +13,9 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
-import threading
+import asyncio
+from collections import defaultdict
+from functools import partial
 
 import plexpy
 from plexpy import activity_handler
@@ -27,206 +29,222 @@ from plexpy import pmsconnect
 from plexpy import web_socket
 
 
-monitor_lock = threading.Lock()
 ext_ping_count = 0
 ext_ping_error = None
 int_ping_count = 0
 
 
-def check_active_sessions(ws_request=False):
+async def _check_active_sessions(jobs):
+    monitor_process = activity_processor.ActivityProcessor()
+    db_streams = await jobs.run_database(monitor_process.get_sessions)
+    await asyncio.to_thread(_invalidate_playback_metadata, db_streams)
 
-    with monitor_lock:
-        monitor_db = database.MonitorDatabase()
-        monitor_process = activity_processor.ActivityProcessor()
-        db_streams = monitor_process.get_sessions()
+    session_list = await pmsconnect.PmsConnect().get_current_activity_async(
+        jobs.plex_client, asyncio.to_thread, jobs.run_database
+    )
+    logger.debug("Tautulli Monitor :: Checking for active streams.")
+    if not session_list:
+        logger.debug("Tautulli Monitor :: Unable to read session list.")
+        return
 
-        # Clear the metadata cache
-        for stream in db_streams:
-            activity_handler.delete_metadata_cache(stream['session_key'])
+    sessions = session_list['sessions']
+    for stream, active in await asyncio.to_thread(_match_sessions, db_streams, sessions):
+        if active:
+            await jobs.run_database(_update_active_stream, stream, active)
+        else:
+            await jobs.run_database(_mark_stream_stopped, stream)
+            await monitor_process.write_session_history_async(
+                jobs, asyncio.to_thread, stream, partial(_finish_stopped_stream, monitor_process, stream)
+            )
 
-        pms_connect = pmsconnect.PmsConnect()
-        session_list = pms_connect.get_current_activity()
+    await jobs.run_database(_record_active_sessions, monitor_process, sessions)
 
-        logger.debug("Tautulli Monitor :: Checking for active streams.")
 
-        if session_list:
-            media_container = session_list['sessions']
+def _invalidate_playback_metadata(streams):
+    for stream in streams:
+        activity_handler.delete_metadata_cache(stream['session_key'])
 
-            # Check our temp table for what we must do with the new streams
-            for stream in db_streams:
-                if any(d['session_key'] == str(stream['session_key']) and d['rating_key'] == str(stream['rating_key'])
-                       for d in media_container):
-                    # The user's session is still active
-                    for session in media_container:
-                        if session['session_key'] == str(stream['session_key']) and \
-                                session['rating_key'] == str(stream['rating_key']):
-                            # The user is still playing the same media item
-                            # Here we can check the play states
-                            if session['state'] != stream['state']:
-                                if session['state'] == 'paused':
-                                    logger.info("Tautulli Monitor :: Session %s paused." % stream['session_key'])
 
-                                    plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_pause'})
+def _match_sessions(streams, sessions):
+    by_key = defaultdict(list)
+    for session in sessions:
+        by_key[session['session_key'], session['rating_key']].append(session)
+    return [(stream, by_key.get((str(stream['session_key']), str(stream['rating_key']))))
+            for stream in streams]
 
-                                if session['state'] == 'playing' and stream['state'] == 'paused':
-                                    logger.info("Tautulli Monitor :: Session %s resumed." % stream['session_key'])
 
-                                    plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_resume'})
+def _update_active_stream(stream, sessions):
+    monitor_db = database.MonitorDatabase()
+    for session in sessions:
+        if session['state'] != stream['state']:
+            if session['state'] == 'paused':
+                logger.info("Tautulli Monitor :: Session %s paused." % stream['session_key'])
 
-                                if session['state'] == 'buffering':
-                                    logger.info("Tautulli Monitor :: Session %s is buffering." % stream['session_key'])
+                plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_pause'})
 
-                                if session['state'] == 'error':
-                                    logger.info("Tautulli Monitor :: Session %s encountered an error." % stream['session_key'])
+            if session['state'] == 'playing' and stream['state'] == 'paused':
+                logger.info("Tautulli Monitor :: Session %s resumed." % stream['session_key'])
 
-                                    plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_error'})
+                plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_resume'})
 
-                            if session['state'] == 'buffering' and plexpy.CONFIG.BUFFER_THRESHOLD > 0:
-                                # The stream is buffering so we need to increment the buffer_count
-                                # We're going just increment on every monitor ping,
-                                # would be difficult to keep track otherwise
-                                monitor_db.action("UPDATE sessions SET buffer_count = buffer_count + 1 "
-                                                  "WHERE session_key = ? AND rating_key = ?",
-                                                  [stream['session_key'], stream['rating_key']])
+            if session['state'] == 'buffering':
+                logger.info("Tautulli Monitor :: Session %s is buffering." % stream['session_key'])
 
-                                # Check the current buffer count and last buffer to determine if we should notify
-                                buffer_values = monitor_db.select("SELECT buffer_count, buffer_last_triggered "
-                                                                  "FROM sessions "
-                                                                  "WHERE session_key = ? AND rating_key = ?",
-                                                                  [stream['session_key'], stream['rating_key']])
+            if session['state'] == 'error':
+                logger.info("Tautulli Monitor :: Session %s encountered an error." % stream['session_key'])
 
-                                if buffer_values[0]['buffer_count'] >= plexpy.CONFIG.BUFFER_THRESHOLD:
-                                    # Push any notifications -
-                                    # Push it on it's own thread so we don't hold up our db actions
-                                    # Our first buffer notification
-                                    if buffer_values[0]['buffer_count'] == plexpy.CONFIG.BUFFER_THRESHOLD:
-                                        logger.info("Tautulli Monitor :: User '%s' has triggered a buffer warning."
-                                                    % stream['user'])
-                                        # Set the buffer trigger time
-                                        monitor_db.action("UPDATE sessions "
-                                                          "SET buffer_last_triggered = strftime('%s', 'now') "
-                                                          "WHERE session_key = ? AND rating_key = ?",
-                                                          [stream['session_key'], stream['rating_key']])
+                plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_error'})
 
-                                        plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_buffer'})
+        if session['state'] == 'buffering' and plexpy.CONFIG.BUFFER_THRESHOLD > 0:
+            # The stream is buffering so we need to increment the buffer_count
+            # We're going just increment on every monitor ping,
+            # would be difficult to keep track otherwise
+            monitor_db.action("UPDATE sessions SET buffer_count = buffer_count + 1 "
+                              "WHERE session_key = ? AND rating_key = ?",
+                              [stream['session_key'], stream['rating_key']])
 
-                                    else:
-                                        # Subsequent buffer notifications after wait time
-                                        if helpers.timestamp() > buffer_values[0]['buffer_last_triggered'] + \
-                                                plexpy.CONFIG.BUFFER_WAIT:
-                                            logger.info("Tautulli Monitor :: User '%s' has triggered multiple buffer warnings."
-                                                    % stream['user'])
-                                            # Set the buffer trigger time
-                                            monitor_db.action("UPDATE sessions "
-                                                              "SET buffer_last_triggered = strftime('%s', 'now') "
-                                                              "WHERE session_key = ? AND rating_key = ?",
-                                                              [stream['session_key'], stream['rating_key']])
+            # Check the current buffer count and last buffer to determine if we should notify
+            buffer_values = monitor_db.select("SELECT buffer_count, buffer_last_triggered "
+                                              "FROM sessions "
+                                              "WHERE session_key = ? AND rating_key = ?",
+                                              [stream['session_key'], stream['rating_key']])
 
-                                            plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_buffer'})
+            if buffer_values[0]['buffer_count'] >= plexpy.CONFIG.BUFFER_THRESHOLD:
+                # Our first buffer notification
+                if buffer_values[0]['buffer_count'] == plexpy.CONFIG.BUFFER_THRESHOLD:
+                    logger.info("Tautulli Monitor :: User '%s' has triggered a buffer warning."
+                                % stream['user'])
+                    # Set the buffer trigger time
+                    monitor_db.action("UPDATE sessions "
+                                      "SET buffer_last_triggered = strftime('%s', 'now') "
+                                      "WHERE session_key = ? AND rating_key = ?",
+                                      [stream['session_key'], stream['rating_key']])
 
-                                logger.debug("Tautulli Monitor :: Session %s is buffering. Count is now %s. Last triggered %s."
-                                             % (stream['session_key'],
-                                                buffer_values[0]['buffer_count'],
-                                                buffer_values[0]['buffer_last_triggered']))
-
-                            # Check if the user has reached the offset in the media we defined as the "watched" percent
-                            # Don't trigger if state is buffer as some clients push the progress to the end when
-                            # buffering on start.
-                            if session['state'] != 'buffering':
-                                progress_percent = helpers.get_percent(session['view_offset'], session['duration'])
-                                notify_states = notification_handler.get_notify_state(session=session)
-                                if (session['media_type'] == 'movie' and progress_percent >= plexpy.CONFIG.MOVIE_WATCHED_PERCENT or
-                                    session['media_type'] == 'episode' and progress_percent >= plexpy.CONFIG.TV_WATCHED_PERCENT or
-                                    session['media_type'] == 'track' and progress_percent >= plexpy.CONFIG.MUSIC_WATCHED_PERCENT) \
-                                    and not any(d['notify_action'] == 'on_watched' for d in notify_states):
-                                    logger.info("Tautulli Monitor :: Session %s watched." % stream['session_key'])
-                                    plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_watched'})
+                    plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_buffer'})
 
                 else:
-                    # The user has stopped playing a stream
-                    if stream['state'] != 'stopped':
-                        logger.info("Tautulli Monitor :: Session %s stopped." % stream['session_key'])
+                    # Subsequent buffer notifications after wait time
+                    if helpers.timestamp() > buffer_values[0]['buffer_last_triggered'] + \
+                            plexpy.CONFIG.BUFFER_WAIT:
+                        logger.info("Tautulli Monitor :: User '%s' has triggered multiple buffer warnings."
+                                % stream['user'])
+                        # Set the buffer trigger time
+                        monitor_db.action("UPDATE sessions "
+                                          "SET buffer_last_triggered = strftime('%s', 'now') "
+                                          "WHERE session_key = ? AND rating_key = ?",
+                                          [stream['session_key'], stream['rating_key']])
 
-                        if not stream['stopped']:
-                            # Set the stream stop time
-                            stream['stopped'] = helpers.timestamp()
-                            monitor_db.action("UPDATE sessions SET stopped = ?, state = ? "
-                                              "WHERE session_key = ? AND rating_key = ?",
-                                              [stream['stopped'], 'stopped', stream['session_key'], stream['rating_key']])
+                        plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_buffer'})
 
-                        progress_percent = helpers.get_percent(stream['view_offset'], stream['duration'])
-                        notify_states = notification_handler.get_notify_state(session=stream)
-                        if (stream['media_type'] == 'movie' and progress_percent >= plexpy.CONFIG.MOVIE_WATCHED_PERCENT or
-                            stream['media_type'] == 'episode' and progress_percent >= plexpy.CONFIG.TV_WATCHED_PERCENT or
-                            stream['media_type'] == 'track' and progress_percent >= plexpy.CONFIG.MUSIC_WATCHED_PERCENT) \
-                            and not any(d['notify_action'] == 'on_watched' for d in notify_states):
-                            logger.info("Tautulli Monitor :: Session %s watched." % stream['session_key'])
-                            plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_watched'})
+            logger.debug("Tautulli Monitor :: Session %s is buffering. Count is now %s. Last triggered %s."
+                         % (stream['session_key'],
+                            buffer_values[0]['buffer_count'],
+                            buffer_values[0]['buffer_last_triggered']))
 
-                        plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_stop'})
+        # Check if the user has reached the offset in the media we defined as the "watched" percent
+        # Don't trigger if state is buffer as some clients push the progress to the end when
+        # buffering on start.
+        if session['state'] != 'buffering':
+            progress_percent = helpers.get_percent(session['view_offset'], session['duration'])
+            notify_states = notification_handler.get_notify_state(session=session)
+            if (session['media_type'] == 'movie' and progress_percent >= plexpy.CONFIG.MOVIE_WATCHED_PERCENT or
+                session['media_type'] == 'episode' and progress_percent >= plexpy.CONFIG.TV_WATCHED_PERCENT or
+                session['media_type'] == 'track' and progress_percent >= plexpy.CONFIG.MUSIC_WATCHED_PERCENT) \
+                and not any(d['notify_action'] == 'on_watched' for d in notify_states):
+                logger.info("Tautulli Monitor :: Session %s watched." % stream['session_key'])
+                plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_watched'})
 
-                    # Write the item history on playback stop
-                    row_id = monitor_process.write_session_history(session=stream)
 
-                    if row_id:
-                        # If session is written to the database successfully, remove the session from the session table
-                        logger.debug("Tautulli Monitor :: Removing sessionKey %s ratingKey %s from session queue"
-                                     % (stream['session_key'], stream['rating_key']))
-                        monitor_process.delete_session(row_id=row_id)
-                    else:
-                        stream['write_attempts'] += 1
+def _mark_stream_stopped(stream):
+    monitor_db = database.MonitorDatabase()
+    if stream['state'] != 'stopped':
+        logger.info("Tautulli Monitor :: Session %s stopped." % stream['session_key'])
 
-                        if stream['write_attempts'] < plexpy.CONFIG.SESSION_DB_WRITE_ATTEMPTS:
-                            logger.warn("Tautulli Monitor :: Failed to write sessionKey %s ratingKey %s to the database. " \
-                                        "Will try again on the next pass. Write attempt %s."
-                                        % (stream['session_key'], stream['rating_key'], str(stream['write_attempts'])))
-                            monitor_process.increment_write_attempts(session_key=stream['session_key'])
-                        else:
-                            logger.warn("Tautulli Monitor :: Failed to write sessionKey %s ratingKey %s to the database. " \
-                                        "Removing session from the database. Write attempt %s."
-                                        % (stream['session_key'], stream['rating_key'], str(stream['write_attempts'])))
-                            logger.debug("Tautulli Monitor :: Removing sessionKey %s ratingKey %s from session queue"
-                                         % (stream['session_key'], stream['rating_key']))
-                            monitor_process.delete_session(session_key=stream['session_key'])
+        if not stream['stopped']:
+            # Set the stream stop time
+            stream['stopped'] = helpers.timestamp()
+            monitor_db.action("UPDATE sessions SET stopped = ?, state = ? "
+                              "WHERE session_key = ? AND rating_key = ?",
+                              [stream['stopped'], 'stopped', stream['session_key'], stream['rating_key']])
 
-            # Process the newly received session data
-            for session in media_container:
-                new_session = monitor_process.write_session(session)
+        progress_percent = helpers.get_percent(stream['view_offset'], stream['duration'])
+        notify_states = notification_handler.get_notify_state(session=stream)
+        if (stream['media_type'] == 'movie' and progress_percent >= plexpy.CONFIG.MOVIE_WATCHED_PERCENT or
+            stream['media_type'] == 'episode' and progress_percent >= plexpy.CONFIG.TV_WATCHED_PERCENT or
+            stream['media_type'] == 'track' and progress_percent >= plexpy.CONFIG.MUSIC_WATCHED_PERCENT) \
+            and not any(d['notify_action'] == 'on_watched' for d in notify_states):
+            logger.info("Tautulli Monitor :: Session %s watched." % stream['session_key'])
+            plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_watched'})
 
-                if new_session:
-                    logger.info("Tautulli Monitor :: Session %s started by user %s (%s) with ratingKey %s (%s)%s."
-                                % (str(session['session_key']), str(session['user_id']), session['username'],
-                                   str(session['rating_key']), session['full_title'], '[Live TV]' if session['live'] else ''))
+        plexpy.NOTIFY_QUEUE.put({'stream_data': stream.copy(), 'notify_action': 'on_stop'})
 
+
+def _finish_stopped_stream(monitor_process, stream, row_id):
+    if row_id:
+        # If session is written to the database successfully, remove the session from the session table
+        logger.debug("Tautulli Monitor :: Removing sessionKey %s ratingKey %s from session queue"
+                     % (stream['session_key'], stream['rating_key']))
+        monitor_process.delete_session(row_id=row_id)
+    else:
+        stream['write_attempts'] += 1
+
+        if stream['write_attempts'] < plexpy.CONFIG.SESSION_DB_WRITE_ATTEMPTS:
+            logger.warn("Tautulli Monitor :: Failed to write sessionKey %s ratingKey %s to the database. " \
+                        "Will try again on the next pass. Write attempt %s."
+                        % (stream['session_key'], stream['rating_key'], str(stream['write_attempts'])))
+            monitor_process.increment_write_attempts(session_key=stream['session_key'])
         else:
-            logger.debug("Tautulli Monitor :: Unable to read session list.")
+            logger.warn("Tautulli Monitor :: Failed to write sessionKey %s ratingKey %s to the database. " \
+                        "Removing session from the database. Write attempt %s."
+                        % (stream['session_key'], stream['rating_key'], str(stream['write_attempts'])))
+            logger.debug("Tautulli Monitor :: Removing sessionKey %s ratingKey %s from session queue"
+                         % (stream['session_key'], stream['rating_key']))
+            monitor_process.delete_session(session_key=stream['session_key'])
 
 
-def connect_server(log=True, startup=False):
-    if log and not startup:
-        logger.info("Tautulli Monitor :: Attempting to reconnect Plex server...")
-
-    try:
-        web_socket.start_thread()
-    except Exception as e:
-        logger.exception("Websocket :: Unable to open connection: %s." % e)
+def _record_active_sessions(monitor_process, sessions):
+    for session in sessions:
+        if monitor_process.write_session(session):
+            logger.info("Tautulli Monitor :: Session %s started by user %s (%s) with ratingKey %s (%s)%s.",
+                        session['session_key'], session['user_id'], session['username'],
+                        session['rating_key'], session['full_title'], '[Live TV]' if session['live'] else '')
 
 
-def check_server_updates():
+async def connect_server(jobs, log=True, startup=False, reconnect=False):
+    async with jobs.playback_poll_lock:
+        if reconnect:
+            await web_socket.stop(jobs)
+            logger.info("Tautulli WebSocket :: Reconnecting websocket...")
+        elif log and not startup:
+            logger.info("Tautulli Monitor :: Attempting to reconnect Plex server...")
 
-    with monitor_lock:
-        logger.info("Tautulli Monitor :: Checking for PMS updates...")
+        try:
+            await _check_active_sessions(jobs)
+        except BlockingIOError:
+            # A busy downstream queue is transient and gives no information
+            # about whether the recorded sessions can be reconciled later.
+            logger.warning("Tautulli WebSocket :: Playback reconciliation is busy. Skipping this poll.")
+        except Exception as error:
+            logger.exception("Tautulli WebSocket :: Failed to check for active sessions: %s.", error)
+            logger.warning("Tautulli WebSocket :: Attempt to fix by flushing temporary sessions...")
+            await jobs.run_database(database.delete_sessions)
 
-        plex_tv = plextv.PlexTV()
-        download_info = plex_tv.get_plex_update()
+        try:
+            web_socket.start(jobs)
+        except Exception as error:
+            logger.exception("Websocket :: Unable to open connection: %s.", error)
 
-        if download_info:
-            logger.info("Tautulli Monitor :: Current PMS version: %s", plexpy.CONFIG.PMS_VERSION)
 
-            if download_info['update_available']:
-                logger.info("Tautulli Monitor :: PMS update available version: %s", download_info['version'])
+async def check_server_updates(client):
+    logger.info("Tautulli Monitor :: Checking for PMS updates...")
 
-                plexpy.NOTIFY_QUEUE.put({'notify_action': 'on_pmsupdate', 'pms_download_info': download_info})
+    plex_tv = plextv.PlexTV()
+    download_info = await plex_tv.get_plex_update_async(client, asyncio.to_thread, pmsconnect.PmsConnect())
+    if download_info:
+        logger.info("Tautulli Monitor :: Current PMS version: %s", plexpy.CONFIG.PMS_VERSION)
 
-            else:
-                logger.info("Tautulli Monitor :: No PMS update available.")
+        if download_info['update_available']:
+            logger.info("Tautulli Monitor :: PMS update available version: %s", download_info['version'])
+            plexpy.NOTIFY_QUEUE.put({'notify_action': 'on_pmsupdate', 'pms_download_info': download_info})
+        else:
+            logger.info("Tautulli Monitor :: No PMS update available.")

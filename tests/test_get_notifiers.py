@@ -18,9 +18,8 @@ from plexpy.api2 import API2
 TEMPLATES = Path(__file__).resolve().parent.parent / "data/interfaces/default"
 
 
-@pytest.mark.parametrize("template", ["info.html", "newsletter_config.html"])
-def test_template_skips_the_notify_log_join(template):
-    source = (TEMPLATES / template).read_text(encoding="utf-8")
+def test_info_template_skips_the_notify_log_join():
+    source = (TEMPLATES / "info.html").read_text(encoding="utf-8")
     assert re.findall(r"notifiers\.get_notifiers\((.*?)\)", source) == [""]
 
 

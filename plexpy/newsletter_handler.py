@@ -15,12 +15,13 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+from functools import partial
 from io import open
 import os
-import queue
+from queue import Full
 import shlex
-import threading
 
+from anyio import CapacityLimiter, to_thread
 from apscheduler.triggers.cron import CronTrigger
 import email.utils
 
@@ -29,36 +30,42 @@ from plexpy import database
 from plexpy import helpers
 from plexpy import logger
 from plexpy import newsletters
+from plexpy.async_http import AsyncHTTPClient
+from plexpy.notification_handler import NotificationQueue
 
 
 NEWSLETTER_SCHED = None
-NEWSLETTER_QUEUE = queue.Queue()
+NEWSLETTER_QUEUE = NotificationQueue(maxsize=32)
 
 
-def process_queue():
-    while True:
-        params = NEWSLETTER_QUEUE.get()
+async def _process_queue(queue, jobs):
+    local_capacity = CapacityLimiter(1)
+    legacy_capacity = CapacityLimiter(1)
 
-        if params is None:
-            break
-        elif params:
-            try:
-                notify(**params)
-            except Exception as e:
-                logger.exception("Tautulli NewsletterHandler :: Newsletter thread exception: %s" % e)
+    async def run_files(operation, /, *args, **kwargs):
+        return await to_thread.run_sync(partial(operation, *args, **kwargs), limiter=local_capacity)
 
-        NEWSLETTER_QUEUE.task_done()
+    async def run_legacy(operation, /, *args, **kwargs):
+        return await to_thread.run_sync(partial(operation, *args, **kwargs), limiter=legacy_capacity)
 
-    logger.info("Tautulli NewsletterHandler :: Newsletter thread exiting...")
+    integration_client = AsyncHTTPClient(max_connections=1)
+    try:
+        with queue.receive() as get:
+            while True:
+                params = await get()
+                try:
+                    await notify(jobs.plex_client, integration_client, jobs.run_database, run_files, run_legacy,
+                                 **params)
+                except Exception:
+                    logger.exception("Tautulli NewsletterHandler :: Newsletter delivery failed")
+                finally:
+                    queue.task_done()
+    finally:
+        await integration_client.aclose()
 
 
-def start_thread():
-    # Newsletters build on their own worker so a long newsletter render
-    # cannot stall playback notifications behind it
-    logger.info("Tautulli NewsletterHandler :: Starting background newsletter handler thread.")
-    thread = threading.Thread(target=process_queue)
-    thread.daemon = True
-    thread.start()
+def start_jobs(jobs):
+    jobs.submit(_process_queue(NEWSLETTER_QUEUE, jobs))
 
 
 def add_newsletter_each(newsletter_id=None, notify_action=None, **kwargs):
@@ -66,11 +73,13 @@ def add_newsletter_each(newsletter_id=None, notify_action=None, **kwargs):
         logger.warn("Tautulli NewsletterHandler :: Notify called but no action received.")
         return
 
-    data = {'newsletter': True,
-            'newsletter_id': newsletter_id,
-            'notify_action': notify_action}
-    data.update(kwargs)
-    NEWSLETTER_QUEUE.put(data)
+    params = dict(newsletter_id=newsletter_id, notify_action=notify_action, **kwargs)
+    try:
+        NEWSLETTER_QUEUE.put_nowait(params)
+    except Full:
+        logger.warning("Tautulli NewsletterHandler :: Newsletter queue is full.")
+        return False
+    return True
 
 
 def schedule_newsletters(newsletter_id=None):
@@ -122,10 +131,13 @@ def schedule_newsletter_job(newsletter_job_id, name='', func=None, remove_job=Fa
             logger.error("Tautulli NewsletterHandler :: Failed to schedule newsletter: %s" % e)
 
 
-def notify(newsletter_id=None, notify_action=None, **kwargs):
+async def notify(plex_client, integration_client, run_database, run_files, run_legacy,
+                 newsletter_id=None, notify_action=None, **kwargs):
     logger.info("Tautulli NewsletterHandler :: Preparing newsletter for newsletter_id %s." % newsletter_id)
 
-    newsletter_config = newsletters.get_newsletter_config(newsletter_id=newsletter_id)
+    newsletter_config = await run_database(
+        newsletters.get_newsletter_config, newsletter_id=newsletter_id, load_config_options=False
+    )
 
     if not newsletter_config:
         logger.error("Tautulli NewsletterHandler :: Unable to prepare newsletter: no config found for newsletter_id %s." % newsletter_id)
@@ -140,40 +152,37 @@ def notify(newsletter_id=None, notify_action=None, **kwargs):
         body = newsletter_config['body']
         message = newsletter_config['message']
 
-    email_msg_id = email.utils.make_msgid()
-    email_reply_msg_id = get_last_newsletter_email_msg_id(newsletter_id=newsletter_id, notify_action=notify_action)
+    email_msg_id = await run_legacy(email.utils.make_msgid)
+    email_reply_msg_id = await run_database(
+        get_last_newsletter_email_msg_id, newsletter_id=newsletter_id, notify_action=notify_action
+    )
 
-    newsletter_agent = newsletters.get_agent_class(agent_id=newsletter_config['agent_id'],
-                                                   config=newsletter_config['config'],
-                                                   email_config=newsletter_config['email_config'],
-                                                   newsletter_id=newsletter_id,
-                                                   newsletter_id_name=newsletter_config['id_name'],
-                                                   subject=subject,
-                                                   body=body,
-                                                   message=message,
-                                                   email_msg_id=email_msg_id,
-                                                   email_reply_msg_id=email_reply_msg_id)
-    newsletter_agent.retrieve_data_and_build_text()
+    newsletter_agent = await run_database(
+        newsletters.get_agent_class, agent_id=newsletter_config['agent_id'],
+        config=newsletter_config['config'], email_config=newsletter_config['email_config'],
+        newsletter_id=newsletter_id, newsletter_id_name=newsletter_config['id_name'],
+        subject=subject, body=body, message=message,
+        email_msg_id=email_msg_id, email_reply_msg_id=email_reply_msg_id
+    )
+    await newsletter_agent.prepare(plex_client, integration_client, run_database, run_files, run_legacy)
 
     # Set the newsletter state in the db
-    newsletter_log_id = set_notify_state(newsletter=newsletter_config,
-                                         notify_action=notify_action,
-                                         subject=newsletter_agent.subject_formatted,
-                                         body=newsletter_agent.body_formatted,
-                                         message=newsletter_agent.message_formatted,
-                                         filename=newsletter_agent.filename_formatted,
-                                         start_date=newsletter_agent.start_date.format('YYYY-MM-DD'),
-                                         end_date=newsletter_agent.end_date.format('YYYY-MM-DD'),
-                                         start_time=newsletter_agent.start_time,
-                                         end_time=newsletter_agent.end_time,
-                                         newsletter_uuid=newsletter_agent.uuid,
-                                         email_msg_id=email_msg_id)
+    newsletter_log_id = await run_database(
+        set_notify_state, newsletter=newsletter_config, notify_action=notify_action,
+        subject=newsletter_agent.subject_formatted, body=newsletter_agent.body_formatted,
+        message=newsletter_agent.message_formatted, filename=newsletter_agent.filename_formatted,
+        start_date=newsletter_agent.start_date.format('YYYY-MM-DD'),
+        end_date=newsletter_agent.end_date.format('YYYY-MM-DD'),
+        start_time=newsletter_agent.start_time, end_time=newsletter_agent.end_time,
+        newsletter_uuid=newsletter_agent.uuid, email_msg_id=email_msg_id
+    )
 
-    # Send the notification
-    success = newsletter_agent.send()
+    success = await newsletter_agent.send(
+        integration_client, run_database, run_files, run_legacy, notify_action, newsletter_log_id
+    )
 
     if success:
-        set_notify_success(newsletter_log_id)
+        await run_database(set_notify_success, newsletter_log_id)
         logger.info("Tautulli NewsletterHandler :: Newsletter sent for newsletter_id %s." % newsletter_id)
         return True
 
@@ -221,37 +230,43 @@ def get_last_newsletter_email_msg_id(newsletter_id, notify_action):
         return result['email_msg_id']
 
 
-def get_newsletter(newsletter_uuid=None, newsletter_id_name=None):
+async def get_newsletter(run_database, run_files, /, newsletter_uuid=None, newsletter_id_name=None):
+    record = await run_database(_find_newsletter, newsletter_uuid, newsletter_id_name)
+    if record:
+        return await run_files(_read_newsletter, record)
+
+
+def _find_newsletter(newsletter_uuid, newsletter_id_name):
     db = database.MonitorDatabase()
 
     if newsletter_uuid:
-        result = db.select_single("SELECT start_date, end_date, uuid, filename FROM newsletter_log "
-                                  "WHERE uuid = ?", [newsletter_uuid])
-    elif newsletter_id_name:
-        result = db.select_single("SELECT start_date, end_date, uuid, filename FROM newsletter_log "
-                                  "JOIN newsletters ON newsletters.id = newsletter_log.newsletter_id "
-                                  "WHERE id_name = ? AND notify_action != 'test' "
-                                  "ORDER BY timestamp DESC LIMIT 1", [newsletter_id_name])
-    else:
-        result = None
+        return db.select_single("SELECT start_date, end_date, uuid, filename FROM newsletter_log "
+                                "WHERE uuid = ?", [newsletter_uuid])
+    if newsletter_id_name:
+        return db.select_single("SELECT start_date, end_date, uuid, filename FROM newsletter_log "
+                                "JOIN newsletters ON newsletters.id = newsletter_log.newsletter_id "
+                                "WHERE id_name = ? AND notify_action != 'test' "
+                                "ORDER BY timestamp DESC LIMIT 1", [newsletter_id_name])
 
-    if result:
-        newsletter_uuid = result['uuid']
-        start_date = result['start_date']
-        end_date = result['end_date']
-        newsletter_file = result['filename'] or 'newsletter_%s-%s_%s.html' % (start_date.replace('-', ''),
-                                                                              end_date.replace('-', ''),
-                                                                              newsletter_uuid)
 
-        newsletter_folder = plexpy.CONFIG.NEWSLETTER_DIR or os.path.join(plexpy.DATA_DIR, 'newsletters')
-        newsletter_file_fp = os.path.join(newsletter_folder, newsletter_file)
+def _read_newsletter(record):
+    newsletter_uuid = record['uuid']
+    filename = record['filename']
+    if not filename:
+        start = record['start_date'].replace('-', '')
+        end = record['end_date'].replace('-', '')
+        filename = f'newsletter_{start}-{end}_{newsletter_uuid}.html'
 
-        if newsletter_file in os.listdir(newsletter_folder):
-            try:
-                with open(newsletter_file_fp, 'r', encoding='utf-8') as n_file:
-                    newsletter = n_file.read()
-                return newsletter
-            except OSError as e:
-                logger.error("Tautulli NewsletterHandler :: Failed to retrieve newsletter '%s': %s" % (newsletter_uuid, e))
-        else:
-            logger.warn("Tautulli NewsletterHandler :: Newsletter file '%s' is missing." % newsletter_file)
+    # Stored filenames select a file directly inside the newsletter directory.
+    if filename != os.path.basename(filename) or filename in ('.', '..'):
+        logger.warning("Tautulli NewsletterHandler :: Newsletter file '%s' is missing.", filename)
+        return
+
+    folder = plexpy.CONFIG.NEWSLETTER_DIR or os.path.join(plexpy.DATA_DIR, 'newsletters')
+    try:
+        with open(os.path.join(folder, filename), 'r', encoding='utf-8') as source:
+            return source.read()
+    except FileNotFoundError:
+        logger.warning("Tautulli NewsletterHandler :: Newsletter file '%s' is missing.", filename)
+    except OSError as error:
+        logger.error("Tautulli NewsletterHandler :: Failed to retrieve newsletter '%s': %s", newsletter_uuid, error)

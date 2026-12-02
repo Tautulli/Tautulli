@@ -19,7 +19,7 @@ from urllib.parse import quote
 import anyio
 import anyio.to_thread
 
-from starlette._utils import create_collapsing_task_group
+from starlette._utils import create_collapsing_task_group, run_shielded
 from starlette.background import BackgroundTask
 from starlette.concurrency import iterate_in_threadpool
 from starlette.datastructures import URL, Headers, MutableHeaders
@@ -412,16 +412,21 @@ class FileResponse(Response):
         if self.background is not None:
             await self.background()
 
-    # TODO: Remove this wrapper once minimum AnyIO includes https://github.com/agronholm/anyio/pull/1314.
     @asynccontextmanager
     async def _open_file(self) -> AsyncIterator[anyio.AsyncFile[bytes]]:
-        file = await anyio.open_file(self.path, mode="rb")
+        file: anyio.AsyncFile[bytes] | None = None
+
+        async def open_file() -> None:
+            nonlocal file
+            file = await anyio.open_file(self.path, mode="rb")
+
         try:
+            await run_shielded(open_file)
+            assert file is not None
             yield file
         finally:
-            # Closing must finish even when the transfer is cancelled.
-            with anyio.CancelScope(shield=True):
-                await file.aclose()
+            if file is not None:
+                await run_shielded(file.aclose)
 
     async def _handle_simple(self, send: Send, send_header_only: bool, send_pathsend: bool) -> None:
         await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})

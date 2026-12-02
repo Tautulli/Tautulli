@@ -8,6 +8,8 @@ now applies the same @sanitize_out() as its sibling endpoints, which
 escapes < and > on every string in the response.
 """
 
+import asyncio
+
 from plexpy import webserve
 
 PAYLOAD = "<img src=x onerror=\"fetch('/xss-tautulli03')\">"
@@ -34,13 +36,13 @@ def test_activity_sessions_are_escaped(monkeypatch):
         "subtitle_language": PAYLOAD,
     }
 
-    def fake_cached():
+    async def fake_cached():
         return {"sessions": [session]}
 
     monkeypatch.setattr(webserve, "get_current_activity_cached",
                         fake_cached)
 
-    result = webserve.WebInterface().get_activity()
+    result = asyncio.run(webserve.WebInterface().get_activity())
 
     data = result["sessions"][0]
     assert data["subtitle_language"] == PAYLOAD.replace("<", "&lt;").replace(">", "&gt;")

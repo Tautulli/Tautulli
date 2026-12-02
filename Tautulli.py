@@ -265,6 +265,7 @@ def main():
     plexpy.initialize(config_file)
 
     # Start the background threads
+    logger.start_async()
     plexpy.start()
 
     # Force the http port if necessary
@@ -345,7 +346,7 @@ def wait():
         logger.info('Received signal: %s', pending_signal)
 
         if pending_signal == 'restart-web':
-            webstart.stop()
+            plexpy.stop_web_server()
             webstart.start()
         elif pending_signal == 'shutdown':
             plexpy.shutdown()

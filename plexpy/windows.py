@@ -96,7 +96,8 @@ class WindowsSystemTray(object):
         set_startup()
 
     def tray_check_update(self, tray_icon):
-        versioncheck.check_update()
+        versioncheck.check_tray_update()
+        self.change_tray_update_icon()
 
     def tray_update(self, tray_icon):
         if plexpy.UPDATE_AVAILABLE:

@@ -15,8 +15,10 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+from asyncio import get_running_loop
 import base64
 import csv
+from functools import partial
 from hmac import compare_digest
 import html
 from io import open, BytesIO
@@ -25,24 +27,24 @@ import linecache
 import os
 import shutil
 import sqlite3
-import ssl as _ssl
 import sys
 import tempfile
-import threading
 import time
 import zipfile
 from urllib.parse import urlencode
 
+from starlette.requests import ClientDisconnect
+from starlette.responses import Response
+
 from plexpy import webstate
+from plexpy.artwork import ArtworkQueueFull
+from plexpy.executor import WorkerBusy
 from plexpy.webstate import NotFound, serve_bytes, serve_download, serve_file
 
 from hashing_passwords import make_hash
 from mako.lookup import TemplateLookup
 import mako.template
 import mako.exceptions
-
-import certifi
-import websocket
 
 if sys.version_info >= (3, 6):
     import secrets
@@ -94,6 +96,13 @@ _ACTIVITY_CACHE_TTL = 2  # seconds
 _activity_cache = {}
 
 
+def _artwork_placeholder(name):
+    placeholder = (webstate.request.artwork_placeholders or {}).get(name)
+    if placeholder:
+        body, headers = placeholder
+        return Response(body, headers=headers)
+
+
 def _cache_plex_image(path, image):
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
@@ -116,15 +125,26 @@ def _cache_plex_image(path, image):
 
 
 
-def get_current_activity_cached():
+def _import_staged_database(path, method, backup):
+    try:
+        database.import_tautulli_db(database=path, method=method, backup=backup)
+    finally:
+        if os.path.exists(path):
+            helpers.delete_file(path)
+
+
+async def get_current_activity_cached():
     cache_key = get_session_user_id()
     now = time.time()
     cached = _activity_cache.get(cache_key)
     if cached and now < cached[0]:
         return cached[1]
 
-    pms_connect = pmsconnect.PmsConnect(token=plexpy.CONFIG.PMS_TOKEN)
-    result = pms_connect.get_current_activity()
+    database = webstate.request.database_work.run
+    pms_connect = await database(pmsconnect.PmsConnect, token=plexpy.CONFIG.PMS_TOKEN)
+    result = await pms_connect.get_current_activity_async(
+        webstate.request.interactive_plex_client, webstate.run_blocking, database
+    )
     if result:
         _activity_cache[cache_key] = (now + _ACTIVITY_CACHE_TTL, result)
     return result
@@ -256,7 +276,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_server_list")
-    def discover(self, all_servers=True, **kwargs):
+    async def discover(self, all_servers=True, **kwargs):
         """ Get all your servers that are published to Plex.tv.
 
             ```
@@ -285,7 +305,7 @@ class WebInterface(object):
         all_servers = helpers.bool_true(all_servers)
 
         plex_tv = plextv.PlexTV()
-        servers_list = plex_tv.discover(all_servers=all_servers)
+        servers_list = await plex_tv.discover(webstate.request.interactive_plex_client, all_servers=all_servers)
 
         if servers_list:
             return servers_list
@@ -342,34 +362,29 @@ class WebInterface(object):
 
     @webstate.expose
     @requireAuth()
-    def get_current_activity(self, **kwargs):
+    async def get_current_activity(self, **kwargs):
 
-        result = get_current_activity_cached()
+        result = await get_current_activity_cached()
 
-        if result:
-            return serve_template(template_name="current_activity.html", data=result)
-        else:
+        if not result:
             logger.warn("Unable to retrieve data for get_current_activity.")
-            return serve_template(template_name="current_activity.html", data=None)
+        return await webstate.run_blocking(serve_template, template_name="current_activity.html", data=result or None)
 
     @webstate.expose
     @requireAuth()
-    def get_current_activity_instance(self, session_key=None, **kwargs):
+    async def get_current_activity_instance(self, session_key=None, **kwargs):
 
-        result = get_current_activity_cached()
+        result = await get_current_activity_cached()
 
-        if result:
-            session = next((s for s in result['sessions'] if s['session_key'] == session_key), None)
-            return serve_template(template_name="current_activity_instance.html", session=session)
-        else:
-            return serve_template(template_name="current_activity_instance.html", session=None)
+        session = next((s for s in result['sessions'] if s['session_key'] == session_key), None) if result else None
+        return await webstate.run_blocking(serve_template, template_name="current_activity_instance.html", session=session)
 
     @webstate.expose
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def terminate_session(self, session_key='', session_id='', message='', **kwargs):
+    async def terminate_session(self, session_key='', session_id='', message='', **kwargs):
         """ Stop a streaming session.
 
             ```
@@ -384,8 +399,12 @@ class WebInterface(object):
                 None
             ```
         """
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.terminate_session(session_key=session_key, session_id=session_id, message=message)
+        database = webstate.request.database_work.run
+        pms_connect = await database(pmsconnect.PmsConnect)
+        result = await pms_connect.terminate_session_async(
+            webstate.request.interactive_plex_client, webstate.run_blocking, database,
+            session_key=session_key, session_id=session_id, message=message
+        )
 
         if isinstance(result, str):
             return {'result': 'error', 'message': 'Failed to terminate session: {}.'.format(result)}
@@ -433,30 +452,37 @@ class WebInterface(object):
 
     @webstate.expose
     @requireAuth()
-    def get_recently_added(self, count='0', media_type='', **kwargs):
-
+    async def get_recently_added(self, count='0', media_type='', **kwargs):
         try:
-            pms_connect = pmsconnect.PmsConnect()
-            result = pms_connect.get_recently_added_details(count=count, media_type=media_type)
+            pms_connect = await webstate.request.database_work.run(pmsconnect.PmsConnect)
+            result = await pms_connect.get_recently_added_details_async(
+                webstate.request.interactive_plex_client, count=count, media_type=media_type)
         except IOError as e:
             logger.error("Unable to retrieve data for get_recently_added: %s" % e)
-            return serve_template(template_name="recently_added.html", data=None)
+            return await webstate.run_blocking(serve_template, template_name="recently_added.html", data=None)
 
         if result and 'recently_added' in result:
-            return serve_template(template_name="recently_added.html", data=result['recently_added'])
+            return await webstate.run_blocking(serve_template, template_name="recently_added.html",
+                                               data=result['recently_added'])
         else:
             logger.warn("Unable to retrieve data for get_recently_added.")
-            return serve_template(template_name="recently_added.html", data=None)
+            return await webstate.run_blocking(serve_template, template_name="recently_added.html", data=None)
 
     @webstate.expose
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def regroup_history(self, **kwargs):
+    async def regroup_history(self, **kwargs):
         """ Regroup play history in the database."""
 
-        threading.Thread(target=activity_processor.regroup_history).start()
+        jobs = plexpy._BACKGROUND_JOBS
+        if jobs is None:
+            return {'result': 'error', 'message': 'The background worker could not accept history regrouping.'}
+        try:
+            jobs.submit_database_job(activity_processor.regroup_history)
+        except BlockingIOError:
+            return {'result': 'error', 'message': 'The background worker could not accept history regrouping.'}
 
         return {'result': 'success',
                 'message': 'Regrouping play history started. Check the logs to monitor any problems.'}
@@ -636,10 +662,10 @@ class WebInterface(object):
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def refresh_libraries_list(self, **kwargs):
+    async def refresh_libraries_list(self, **kwargs):
         """ Manually refresh the libraries list. """
         logger.info("Manual libraries list refresh requested.")
-        result = libraries.refresh_libraries()
+        result = await libraries.wait_for_refresh()
 
         if result:
             return {'result': 'success', 'message': 'Libraries list refreshed.'}
@@ -648,8 +674,9 @@ class WebInterface(object):
 
     @webstate.expose
     @requireAuth()
-    def library(self, section_id=None, **kwargs):
-        if not allow_session_library(section_id):
+    async def library(self, section_id=None, **kwargs):
+        database = webstate.request.database_work.run
+        if not await database(allow_session_library, section_id):
             raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
         config = {
@@ -660,28 +687,28 @@ class WebInterface(object):
         if section_id:
             try:
                 library_data = libraries.Libraries()
-                library_details = library_data.get_details(section_id=section_id)
+                library_details = await library_data.get_details_async(database, section_id)
             except Exception:
                 logger.exception("Unable to retrieve library details for section_id %r " % section_id)
-                return serve_template(template_name="library.html", title="Library", data=None, config=config)
+                return await webstate.run_blocking(serve_template, template_name="library.html", title="Library", data=None, config=config)
         else:
             logger.warn("Library page requested but no section_id received.")
-            return serve_template(template_name="library.html", title="Library", data=None, config=config)
+            return await webstate.run_blocking(serve_template, template_name="library.html", title="Library", data=None, config=config)
 
-        return serve_template(template_name="library.html", title="Library", data=library_details, config=config)
+        return await webstate.run_blocking(serve_template, template_name="library.html", title="Library", data=library_details, config=config)
 
     @webstate.expose
     @requireAuth(member_of("admin"))
-    def edit_library_dialog(self, section_id=None, **kwargs):
+    async def edit_library_dialog(self, section_id=None, **kwargs):
         if section_id:
             library_data = libraries.Libraries()
-            result = library_data.get_details(section_id=section_id)
+            result = await library_data.get_details_async(webstate.request.database_work.run, section_id)
             status_message = ''
         else:
             result = None
             status_message = 'An error occurred.'
 
-        return serve_template(template_name="edit_library.html", title="Edit Library",
+        return await webstate.run_blocking(serve_template, template_name="edit_library.html", title="Edit Library",
                               data=result, server_id=plexpy.CONFIG.PMS_IDENTIFIER, status_message=status_message)
 
     @webstate.expose
@@ -784,30 +811,34 @@ class WebInterface(object):
 
     @webstate.expose
     @requireAuth()
-    def library_recently_added(self, section_id=None, limit='10', **kwargs):
-        if not allow_session_library(section_id):
-            return serve_template(template_name="library_recently_added.html", data=None, title="Recently Added")
+    async def library_recently_added(self, section_id=None, limit='10', **kwargs):
+        db = webstate.request.database_work
+        if not await db.run(allow_session_library, section_id):
+            return await webstate.run_blocking(serve_template, template_name="library_recently_added.html",
+                                               data=None, title="Recently Added")
 
         if section_id:
-            pms_connect = pmsconnect.PmsConnect()
-            result = pms_connect.get_recently_added_details(section_id=section_id, count=limit)
+            pms_connect = await db.run(pmsconnect.PmsConnect)
+            result = await pms_connect.get_recently_added_details_async(
+                webstate.request.interactive_plex_client, section_id=section_id, count=limit)
         else:
             result = None
 
         if result and result['recently_added']:
-            return serve_template(template_name="library_recently_added.html", data=result['recently_added'], title="Recently Added")
+            data = result['recently_added']
         else:
             logger.warn("Unable to retrieve data for library_recently_added.")
-            return serve_template(template_name="library_recently_added.html", data=None, title="Recently Added")
+            data = None
+        return await webstate.run_blocking(serve_template, template_name="library_recently_added.html",
+                                           data=data, title="Recently Added")
 
     @webstate.expose
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    @sanitize_out()
     @addtoapi()
-    def get_library_media_info(self, section_id=None, section_type=None, rating_key=None, refresh='',
-                               include_archived=None, **kwargs):
+    async def get_library_media_info(self, section_id=None, section_type=None, rating_key=None, refresh='',
+                                     include_archived=None, **kwargs):
         """ Get the data on the Tautulli media info tables.
 
             ```
@@ -895,14 +926,12 @@ class WebInterface(object):
             refresh = False
 
         library_data = libraries.Libraries()
-        result = library_data.get_datatables_media_info(section_id=section_id,
-                                                        section_type=section_type,
-                                                        rating_key=rating_key,
-                                                        refresh=refresh,
-                                                        kwargs=kwargs,
-                                                        include_archived=helpers.bool_true(include_archived))
-
-        return result
+        table = await library_data.get_datatables_media_info(
+            webstate.request.interactive_plex_client, webstate.run_blocking, webstate.request.database_work.run,
+            section_id=section_id, section_type=section_type, rating_key=rating_key, refresh=refresh,
+            kwargs=kwargs, include_archived=helpers.bool_true(include_archived)
+        )
+        return await webstate.run_blocking(helpers.sanitize, table)
 
     @webstate.expose
     @webstate.json_out
@@ -1407,10 +1436,10 @@ class WebInterface(object):
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def refresh_users_list(self, **kwargs):
+    async def refresh_users_list(self, **kwargs):
         """ Manually refresh the users list. """
         logger.info("Manual users list refresh requested.")
-        result = users.refresh_users()
+        result = await users.wait_for_refresh()
 
         if result:
             return {'result': 'success', 'message': 'Users list refreshed.'}
@@ -2343,6 +2372,7 @@ class WebInterface(object):
     @requireAuth()
     @sanitize_out()
     @addtoapi()
+    @webstate.database_read
     def get_user_names(self, include_archived=None, **kwargs):
         """ Get a list of all user and user ids.
 
@@ -2373,6 +2403,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_by_date(self, time_range='30', user_id=None, y_axis='plays', grouping=None,
                           include_archived=None, **kwargs):
         """ Get graph data by date.
@@ -2419,6 +2450,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_by_dayofweek(self, time_range='30', user_id=None, y_axis='plays', grouping=None,
                                include_archived=None, **kwargs):
         """ Get graph data by day of the week.
@@ -2465,6 +2497,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_by_hourofday(self, time_range='30', user_id=None, y_axis='plays', grouping=None,
                                include_archived=None, **kwargs):
         """ Get graph data by hour of the day.
@@ -2511,6 +2544,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_per_month(self, time_range='12', y_axis='plays', user_id=None, grouping=None,
                             include_archived=None, **kwargs):
         """ Get graph data by month.
@@ -2557,6 +2591,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_by_top_10_platforms(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
                                       include_archived=None, **kwargs):
         """ Get graph data by top 10 platforms.
@@ -2603,6 +2638,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_by_top_10_users(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
                                   include_archived=None, **kwargs):
         """ Get graph data by top 10 users.
@@ -2649,6 +2685,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_by_stream_type(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
                                  include_archived=None, **kwargs):
         """ Get graph data by stream type by date.
@@ -2694,6 +2731,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_concurrent_streams_by_stream_type(self, time_range='30', user_id=None,
                                               include_archived=None, **kwargs):
         """ Get graph data for concurrent streams by stream type by date.
@@ -2734,6 +2772,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_by_source_resolution(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
                                        include_archived=None, **kwargs):
         """ Get graph data by source resolution.
@@ -2779,6 +2818,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_plays_by_stream_resolution(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
                                        include_archived=None, **kwargs):
         """ Get graph data by stream resolution.
@@ -2824,6 +2864,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_stream_type_by_top_10_users(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
                                         include_archived=None, **kwargs):
         """ Get graph data by stream type by top 10 users.
@@ -2869,6 +2910,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth()
     @addtoapi()
+    @webstate.database_read
     def get_stream_type_by_top_10_platforms(self, time_range='30', y_axis='plays', user_id=None, grouping=None,
                                             include_archived=None, **kwargs):
         """ Get graph data by stream type by top 10 platforms.
@@ -2930,15 +2972,18 @@ class WebInterface(object):
     @webstate.json_out
     @sanitize_out()
     @requireAuth()
-    def get_sync(self, machine_id=None, user_id=None, **kwargs):
+    async def get_sync(self, machine_id=None, user_id=None, **kwargs):
         if user_id == 'null':
             user_id = None
 
         if get_session_user_id():
             user_id = get_session_user_id()
 
-        plex_tv = plextv.PlexTV(token=plexpy.CONFIG.PMS_TOKEN)
-        result = plex_tv.get_synced_items(machine_id=machine_id, user_id_filter=user_id)
+        database = webstate.request.database_work.run
+        plex_tv = await database(plextv.PlexTV, token=plexpy.CONFIG.PMS_TOKEN)
+        result = await plex_tv.get_synced_items_async(
+            webstate.request.interactive_plex_client, database, machine_id=machine_id, user_id_filter=user_id
+        )
 
         if result:
             output = {"data": result}
@@ -2952,7 +2997,7 @@ class WebInterface(object):
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def delete_sync_rows(self, client_id=None, sync_id=None, **kwargs):
+    async def delete_sync_rows(self, client_id=None, sync_id=None, **kwargs):
         """ Delete a synced item from a device.
 
             ```
@@ -2968,8 +3013,10 @@ class WebInterface(object):
             ```
         """
         if client_id and sync_id:
-            plex_tv = plextv.PlexTV()
-            delete_row = plex_tv.delete_sync(client_id=client_id, sync_id=sync_id)
+            plex_tv = await webstate.request.database_work.run(plextv.PlexTV)
+            delete_row = await plex_tv.delete_sync_async(
+                webstate.request.interactive_plex_client, client_id=client_id, sync_id=sync_id
+            )
             if delete_row:
                 return {'result': 'success', 'message': 'Synced item deleted successfully.'}
             else:
@@ -3193,6 +3240,7 @@ class WebInterface(object):
     @requireAuth(member_of("admin"))
     @sanitize_out()
     @addtoapi()
+    @webstate.database_read
     def get_newsletter_log(self, **kwargs):
         """ Get the data on the Tautulli newsletter logs table.
 
@@ -3298,7 +3346,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def delete_newsletter_log(self, **kwargs):
+    async def delete_newsletter_log(self, **kwargs):
         """ Delete the Tautulli newsletter logs.
 
             ```
@@ -3313,7 +3361,7 @@ class WebInterface(object):
             ```
         """
         data_factory = datafactory.DataFactory()
-        result = data_factory.delete_newsletter_log()
+        result = await webstate.request.database_work.run(data_factory.delete_newsletter_log)
         res = 'success' if result else 'error'
         msg = 'Cleared newsletter logs.' if result else 'Failed to clear newsletter logs.'
 
@@ -3572,13 +3620,16 @@ class WebInterface(object):
         # Get new server URLs for SSL communications and get new server friendly name
         if server_changed:
             plextv.get_server_resources()
-            if plexpy.WS_CONNECTED:
-                web_socket.reconnect()
+            if plexpy.WS_CONNECTED and plexpy._BACKGROUND_JOBS:
+                jobs = plexpy._BACKGROUND_JOBS
+                jobs.submit(activity_pinger.connect_server(jobs, reconnect=True))
 
         # If first run, start websocket
         if first_run:
             webstart.restart()
-            activity_pinger.connect_server(log=True, startup=True)
+            if plexpy._BACKGROUND_JOBS:
+                jobs = plexpy._BACKGROUND_JOBS
+                jobs.submit(activity_pinger.connect_server(jobs, startup=True))
 
         # Apply the debug logging setting without a restart
         if verbose_changed:
@@ -3593,13 +3644,13 @@ class WebInterface(object):
         if https_changed:
             create_https_certificates(plexpy.CONFIG.HTTPS_CERT, plexpy.CONFIG.HTTPS_KEY)
 
-        # Refresh users table if our server IP changes.
+        # Refresh the library list if our server IP changes.
         if refresh_libraries:
-            threading.Thread(target=libraries.refresh_libraries).start()
+            libraries.submit_refresh()
 
         # Refresh users table if our server IP changes.
         if refresh_users:
-            threading.Thread(target=users.refresh_users).start()
+            users.submit_refresh()
 
         logger.info("Tautulli WebInterface :: Settings saved.")
         return {'result': 'success', 'message': 'Settings saved.'}
@@ -3607,24 +3658,23 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def check_pms_token(self, **kwargs):
-        plextv.notify_token_expired()
+    async def check_pms_token(self, **kwargs):
+        await plextv.notify_token_expired_async(webstate.request.interactive_plex_client)
         if plexpy.plextv_token_is_bad():
             webstate.response.status = 401
 
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_pms_downloads(self, update_channel, **kwargs):
-        plex_tv = plextv.PlexTV()
-        downloads = plex_tv.get_plex_downloads(update_channel=update_channel)
-        return downloads
+    async def get_pms_downloads(self, update_channel, **kwargs):
+        return await plextv.PlexTV().get_plex_downloads_async(webstate.request.interactive_plex_client, update_channel)
 
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_server_resources(self, **kwargs):
-        return plextv.get_server_resources(return_server=True, **kwargs)
+    async def get_server_resources(self, **kwargs):
+        return await plextv.get_server_resources_async(webstate.request.interactive_plex_client,
+                                                       return_server=True, **kwargs)
 
     @webstate.expose
     @webstate.post_only
@@ -3658,11 +3708,11 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_server_update_params(self, **kwargs):
-        plex_tv = plextv.PlexTV()
-        plexpass = plex_tv.get_plexpass_status()
+    async def get_server_update_params(self, **kwargs):
+        client = webstate.request.interactive_plex_client
+        plexpass = await plextv.PlexTV().get_plexpass_status_async(client)
 
-        update_channel = pmsconnect.PmsConnect().get_server_update_channel()
+        await pmsconnect.PmsConnect().get_server_update_channel_async(client)
 
         return {'plexpass': plexpass,
                 'pms_platform': common.PMS_PLATFORM_NAME_OVERRIDES.get(
@@ -3753,7 +3803,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def get_notifier_config(self, notifier_id=None, **kwargs):
+    async def get_notifier_config(self, notifier_id=None, **kwargs):
         """ Get the configuration for an existing notification agent.
 
             ```
@@ -3793,20 +3843,23 @@ class WebInterface(object):
                      }
             ```
         """
-        result = notifiers.get_notifier_config(notifier_id=notifier_id, mask_passwords=True)
-        return result
+        return await notifiers.get_notifier_config_async(
+            webstate.request.integration_client, webstate.request.database_work.run, webstate.run_external,
+            notifier_id=notifier_id, mask_passwords=True,
+        )
 
     @webstate.expose
     @requireAuth(member_of("admin"))
-    def get_notifier_config_modal(self, notifier_id=None, **kwargs):
-        result = notifiers.get_notifier_config(notifier_id=notifier_id, mask_passwords=True)
+    async def get_notifier_config_modal(self, notifier_id=None, **kwargs):
+        result = await WebInterface.get_notifier_config(self, notifier_id=notifier_id)
 
         parameters = [
                 {'name': param['name'], 'type': param['type'], 'value': param['value']}
                 for category in common.NOTIFICATION_PARAMETERS for param in category['parameters']
             ]
 
-        return serve_template(template_name="notifier_config.html", notifier=result, parameters=parameters)
+        return await webstate.run_blocking(serve_template, template_name="notifier_config.html",
+                                           notifier=result, parameters=parameters)
 
     @webstate.expose
     @webstate.post_only
@@ -3946,16 +3999,14 @@ class WebInterface(object):
         test = 'test ' if notify_action == 'test' else ''
 
         if notifier_id:
-            notifier = notifiers.get_notifier_config(notifier_id=notifier_id)
+            notifier = notifiers.get_notifier_config(notifier_id=notifier_id, load_config_options=False)
 
             if notifier:
                 logger.info("Sending %s%s notification." % (test, notifier['agent_label']))
-                notification_handler.add_notifier_each(notifier_id=notifier_id,
-                                                       notify_action=notify_action,
-                                                       subject=subject,
-                                                       body=body,
-                                                       manual_trigger=True,
-                                                       **kwargs)
+                if not notification_handler.enqueue_manual_notification(dict(
+                        notifier_id=notifier_id, notify_action=notify_action,
+                        subject=subject, body=body, manual_trigger=True, **kwargs)):
+                    return {'result': 'error', 'message': 'Notification queue is full.'}
                 return {'result': 'success', 'message': 'Notification queued.'}
             else:
                 logger.warn("Unable to send %snotification, invalid notifier_id %r." % (test, notifier_id))
@@ -4045,8 +4096,8 @@ class WebInterface(object):
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def zapier_test_hook(self, zapier_hook='', **kwargs):
-        success = notifiers.ZAPIER(config={'hook': zapier_hook})._test_hook()
+    async def zapier_test_hook(self, zapier_hook='', **kwargs):
+        success = await notifiers.ZAPIER(config={'hook': zapier_hook})._test_hook(webstate.request.integration_client)
         if success:
             return {'result': 'success', 'msg': 'Test Zapier webhook sent.'}
         else:
@@ -4139,7 +4190,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def import_database(self, database_file=None, database_path=None, method=None, backup=False, **kwargs):
+    async def import_database(self, database_file=None, database_path=None, method=None, backup=False, **kwargs):
         """ Import a Tautulli database into Tautulli.
 
             ```
@@ -4161,40 +4212,51 @@ class WebInterface(object):
                      }
             ```
         """
-        if database_path:
-            database_file_name = os.path.basename(database_path)
-            database_cache_path = os.path.join(plexpy.CONFIG.CACHE_DIR, database_file_name + '.import.db')
-            logger.info("Received database file '%s' for import. Saving to cache: %s",
-                        database_file_name, database_cache_path)
-            database_path = shutil.copyfile(database_path, database_cache_path)
-
-        elif database_file:
-            database_file_name = os.path.basename(database_file.filename)
-            database_path = os.path.join(plexpy.CONFIG.CACHE_DIR, database_file_name + '.import.db')
-            logger.info("Received database file '%s' for import. Saving to cache: %s",
-                        database_file_name, database_path)
-            with open(database_path, 'wb') as f:
-                while True:
-                    data = database_file.file.read(8192)
-                    if not data:
-                        break
-                    f.write(data)
-
-        if not database_path:
+        if not (database_path or database_file):
             return {'result': 'error', 'message': 'No database specified for import'}
 
-        db_check_msg = database.validate_database(database=database_path)
-        if db_check_msg == 'success':
-            threading.Thread(target=database.import_tautulli_db,
-                             kwargs={'database': database_path,
-                                     'method': method,
-                                     'backup': helpers.bool_true(backup)}).start()
-            return {'result': 'success',
-                    'message': 'Database import has started. Check the logs to monitor any problems.'}
-        else:
-            if database_file:
-                helpers.delete_file(database_path)
+        jobs = plexpy._BACKGROUND_JOBS
+        if jobs is None:
+            return {'result': 'error', 'message': 'The background worker could not accept the database import.'}
+
+        admitted = False
+
+        def clean_unsubmitted(path):
+            if not admitted:
+                helpers.delete_file(path)
+
+        def stage():
+            temp = tempfile.NamedTemporaryFile(dir=plexpy.CONFIG.CACHE_DIR, suffix='.import.db', delete=False)
+            try:
+                with temp:
+                    if database_path:
+                        with open(database_path, 'rb') as source:
+                            shutil.copyfileobj(source, temp)
+                    else:
+                        shutil.copyfileobj(database_file.file, temp)
+            except BaseException:
+                helpers.delete_file(temp.name)
+                raise
+
+            # The request owns this private copy until the process owner
+            # accepts it, including cancellation during SQLite validation.
+            webstate.on_response_close(clean_unsubmitted, temp.name)
+            filename = os.path.basename(database_path or database_file.filename)
+            logger.info("Received database file '%s' for import. Saved to cache: %s", filename, temp.name)
+            return temp.name
+
+        staged_path = await webstate.run_blocking(stage)
+        db_check_msg = await webstate.request.database_work.run(database.validate_database, database=staged_path)
+        if db_check_msg != 'success':
             return {'result': 'error', 'message': db_check_msg}
+
+        try:
+            jobs.submit_database_job(_import_staged_database, staged_path, method, helpers.bool_true(backup))
+        except BlockingIOError:
+            return {'result': 'error', 'message': 'The background worker could not accept the database import.'}
+        admitted = True
+        return {'result': 'success',
+                'message': 'Database import has started. Check the logs to monitor any problems.'}
 
     @webstate.expose
     @webstate.post_only
@@ -4243,9 +4305,8 @@ class WebInterface(object):
             return {'result': 'error', 'message': 'No config specified for import'}
 
         config.set_import_thread(config=config_path, backup=helpers.bool_true(backup))
-        thread = config.IMPORT_THREAD
-        if isinstance(self, API2) and thread and thread.ident is None:
-            thread.start()
+        if isinstance(self, API2):
+            config.start_import_thread()
 
         return {'result': 'success',
                 'message': 'Config import has started. Check the logs to monitor any problems. '
@@ -4280,7 +4341,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def get_server_id(self, hostname=None, port=None, identifier=None, ssl=0, manual=0,
+    async def get_server_id(self, hostname=None, port=None, identifier=None, ssl=0, manual=0,
                       get_url=False, test_websocket=False, **kwargs):
         """ Get the PMS server identifier.
 
@@ -4299,13 +4360,14 @@ class WebInterface(object):
         """
         ssl = helpers.bool_true(ssl)
         manual = helpers.bool_true(manual)
+        client = webstate.request.interactive_plex_client
 
         # Attempt to get the pms_identifier from plex.tv if the server is published
         # Works for all PMS SSL settings
         if not identifier and hostname and port:
             plex_tv = plextv.PlexTV()
-            servers = plex_tv.discover()
-            ip_address = get_ip(hostname)
+            servers = await plex_tv.discover(client)
+            ip_address = await webstate.run_external(get_ip, hostname)
 
             for server in servers:
                 if (server['ip'] == hostname or server['ip'] == ip_address) and server['port'] == port:
@@ -4321,9 +4383,7 @@ class WebInterface(object):
 
                 request_handler = http_handler.HTTPHandler(urls=url,
                                                            ssl_verify=False)
-                request = request_handler.make_request(uri=uri,
-                                                       request_type='GET',
-                                                       output_format='xml')
+                request = await request_handler.make_request_async(client, uri, output_format='xml')
                 if request:
                     xml_head = request.getElementsByTagName('MediaContainer')[0]
                     identifier = xml_head.getAttribute('machineIdentifier')
@@ -4332,41 +4392,14 @@ class WebInterface(object):
 
         if identifier:
             if helpers.bool_true(get_url):
-                server = plextv.get_server_resources(return_server=True, pms_ip=hostname,
-                                                     pms_port=port,
-                                                     pms_ssl=ssl,
-                                                     pms_url_manual=manual,
-                                                     pms_identifier=identifier)
+                server = await plextv.get_server_resources_async(
+                    client, return_server=True, pms_ip=hostname, pms_port=port,
+                    pms_ssl=ssl, pms_url_manual=manual, pms_identifier=identifier)
                 result['url'] = server['pms_url']
                 result['ws'] = None
 
                 if helpers.bool_true(test_websocket):
-                    # Quick test websocket connection
-                    ws_url = result['url'].replace('http', 'ws', 1) + '/:/websockets/notifications'
-                    header = ['X-Plex-Token: %s' % plexpy.CONFIG.PMS_TOKEN]
-                    # Enforce SSL as needed
-                    if ssl:
-                        secure = 'secure '
-                        if plexpy.CONFIG.VERIFY_SSL_CERT:
-                            # certifi covers a Python with no system CA store, like the macOS app
-                            context = _ssl.create_default_context()
-                            context.load_verify_locations(certifi.where())
-                            sslopt = {'context': context}
-                        else:
-                            sslopt = {'cert_reqs': _ssl.CERT_NONE}
-                    else:
-                        secure = ''
-                        sslopt = None
-
-                    logger.debug("Testing %swebsocket connection..." % secure)
-                    try:
-                        test_ws = websocket.create_connection(ws_url, header=header, sslopt=sslopt)
-                        test_ws.close()
-                        logger.debug("Websocket connection test successful.")
-                        result['ws'] = True
-                    except (websocket.WebSocketException, IOError, Exception) as e:
-                        logger.error("Websocket connection test failed: %s" % e)
-                        result['ws'] = False
+                    result['ws'] = await web_socket.test_connection(result['url'], ssl)
 
             return result
         else:
@@ -4408,7 +4441,7 @@ class WebInterface(object):
     @webstate.expose
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def get_server_pref(self, pref=None, **kwargs):
+    async def get_server_pref(self, pref=None, **kwargs):
         """ Get a specified PMS server preference.
 
             ```
@@ -4420,8 +4453,8 @@ class WebInterface(object):
             ```
         """
 
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_server_pref(pref=pref)
+        pms_connect = await webstate.run_blocking(pmsconnect.PmsConnect)
+        result = await pms_connect.get_server_pref_async(webstate.request.interactive_plex_client, pref=pref)
 
         if result:
             return result
@@ -4453,7 +4486,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def update_check(self, **kwargs):
+    async def update_check(self, **kwargs):
         """ Check for Tautulli updates.
 
             ```
@@ -4471,42 +4504,42 @@ class WebInterface(object):
                     }
             ```
         """
-        versioncheck.check_update()
+        version = await versioncheck.check_update(webstate.request.integration_client, run_blocking=webstate.run_blocking)
 
-        if plexpy.UPDATE_AVAILABLE is None:
+        if version.available is None:
             update = {'result': 'error',
                       'update': None,
                       'message': 'You are running an unknown version of Tautulli.'
                       }
 
-        elif plexpy.UPDATE_AVAILABLE == 'release':
+        elif version.available == 'release':
             update = {'result': 'success',
                       'update': True,
                       'release': True,
-                      'message': 'A new release (%s) of Tautulli is available.' % plexpy.LATEST_RELEASE,
+                      'message': 'A new release (%s) of Tautulli is available.' % version.latest_release,
                       'current_release': plexpy.common.RELEASE,
-                      'latest_release': plexpy.LATEST_RELEASE,
+                      'latest_release': version.latest_release,
                       'release_url': helpers.anon_url(
                           'https://github.com/%s/%s/releases/tag/%s'
                           % (plexpy.CONFIG.GIT_USER,
                              plexpy.CONFIG.GIT_REPO,
-                             plexpy.LATEST_RELEASE))
+                             version.latest_release))
                       }
 
-        elif plexpy.UPDATE_AVAILABLE == 'commit':
+        elif version.available == 'commit':
             update = {'result': 'success',
                       'update': True,
                       'release': False,
                       'message': 'A newer version of Tautulli is available.',
-                      'current_version': plexpy.CURRENT_VERSION,
-                      'latest_version': plexpy.LATEST_VERSION,
-                      'commits_behind': plexpy.COMMITS_BEHIND,
+                      'current_version': version.current_version,
+                      'latest_version': version.latest_version,
+                      'commits_behind': version.commits_behind,
                       'compare_url': helpers.anon_url(
                           'https://github.com/%s/%s/compare/%s...%s'
                           % (plexpy.CONFIG.GIT_USER,
                              plexpy.CONFIG.GIT_REPO,
-                             plexpy.CURRENT_VERSION,
-                             plexpy.LATEST_VERSION))
+                             version.current_version,
+                             version.latest_version))
                       }
 
         else:
@@ -4582,8 +4615,7 @@ class WebInterface(object):
     @webstate.post_only
     @requireAuth(member_of("admin"))
     def restart_import_config(self, **kwargs):
-        if config.IMPORT_THREAD:
-            config.IMPORT_THREAD.start()
+        config.start_import_thread()
         return self.do_state_change(None, 'Importing a Config', 15)
 
     @webstate.expose
@@ -4607,11 +4639,13 @@ class WebInterface(object):
 
     @webstate.expose
     @requireAuth()
-    def info(self, rating_key=None, guid=None, source=None, section_id=None, user_id=None, **kwargs):
+    async def info(self, rating_key=None, guid=None, source=None, section_id=None, user_id=None, **kwargs):
         if rating_key and not str(rating_key).isdigit():
             raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
         metadata = None
+        database = webstate.request.database_work.run
+        client = webstate.request.interactive_plex_client
 
         config = {
             "pms_identifier": plexpy.CONFIG.PMS_IDENTIFIER,
@@ -4620,64 +4654,72 @@ class WebInterface(object):
 
         if user_id:
             user_data = users.Users()
-            user_info = user_data.get_details(user_id=user_id)
+            user_info = await user_data.get_details_async(client, database, user_id=user_id)
         else:
             user_info = {}
 
         # Try to get metadata from the Plex server first
         if rating_key:
-            pms_connect = pmsconnect.PmsConnect()
-            metadata = pms_connect.get_metadata_details(rating_key=rating_key, section_id=section_id)
+            pms_connect = await database(pmsconnect.PmsConnect)
+            metadata = await pms_connect.get_metadata_details_async(
+                client, webstate.run_blocking, database, rating_key=rating_key, section_id=section_id
+            )
 
         # If the item is not found on the Plex server, get the metadata from history
         if not metadata and source == 'history':
             data_factory = datafactory.DataFactory()
-            metadata = data_factory.get_metadata_details(rating_key=rating_key, guid=guid)
+            metadata = await database(data_factory.get_metadata_details, rating_key=rating_key, guid=guid)
 
         if metadata:
             data_factory = datafactory.DataFactory()
-            poster_info = data_factory.get_poster_info(metadata=metadata)
+            poster_info = await database(data_factory.get_poster_info, metadata=metadata)
             metadata.update(poster_info)
-            lookup_info = data_factory.get_lookup_info(metadata=metadata)
+            lookup_info = await database(data_factory.get_lookup_info, metadata=metadata)
             metadata.update(lookup_info)
 
         if metadata:
-            if metadata['section_id'] and not allow_session_library(metadata['section_id']):
+            if metadata['section_id'] and not await database(allow_session_library, metadata['section_id']):
                 raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
 
-            return serve_template(template_name="info.html", metadata=metadata, title="Info",
+            return await webstate.run_blocking(serve_template, template_name="info.html", metadata=metadata, title="Info",
                                   config=config, source=source, user_info=user_info)
         else:
             if get_session_user_id():
                 raise webstate.HTTPRedirect(plexpy.HTTP_ROOT)
             else:
-                return self.update_metadata(rating_key)
+                return await self.update_metadata(rating_key)
 
     @webstate.expose
     @requireAuth()
-    def get_item_children(self, rating_key='', media_type=None, **kwargs):
+    async def get_item_children(self, rating_key='', media_type=None, **kwargs):
 
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_item_children(rating_key=rating_key, media_type=media_type)
+        database = webstate.request.database_work.run
+        pms_connect = await database(pmsconnect.PmsConnect)
+        result = await pms_connect.get_item_children_async(
+            webstate.request.interactive_plex_client, webstate.run_blocking, database, rating_key=rating_key, media_type=media_type
+        )
 
         if result:
-            return serve_template(template_name="info_children_list.html", data=result,
+            return await webstate.run_blocking(serve_template, template_name="info_children_list.html", data=result,
                                   media_type=media_type, title="Children List")
         else:
             logger.warn("Unable to retrieve data for get_item_children.")
-            return serve_template(template_name="info_children_list.html", data=None, title="Children List")
+            return await webstate.run_blocking(serve_template, template_name="info_children_list.html", data=None, title="Children List")
 
     @webstate.expose
     @requireAuth()
-    def get_item_children_related(self, rating_key='', title='', **kwargs):
+    async def get_item_children_related(self, rating_key='', title='', **kwargs):
 
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_item_children_related(rating_key=rating_key)
+        database = webstate.request.database_work.run
+        pms_connect = await database(pmsconnect.PmsConnect)
+        result = await pms_connect.get_item_children_related_async(
+            webstate.request.interactive_plex_client, webstate.run_blocking, rating_key=rating_key
+        )
 
         if result:
-            return serve_template(template_name="info_collection_list.html", data=result, title=title)
+            return await webstate.run_blocking(serve_template, template_name="info_collection_list.html", data=result, title=title)
         else:
-            return serve_template(template_name="info_collection_list.html", data=None, title=title)
+            return await webstate.run_blocking(serve_template, template_name="info_collection_list.html", data=None, title=title)
 
     @webstate.expose
     @requireAuth()
@@ -4830,7 +4872,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_children_metadata")
-    def get_children_metadata_details(self, rating_key='', media_type=None, **kwargs):
+    async def get_children_metadata_details(self, rating_key='', media_type=None, **kwargs):
         """ Get the metadata for the children of a media item.
 
             ```
@@ -4895,9 +4937,11 @@ class WebInterface(object):
                      }
             ```
         """
-        pms_connect = pmsconnect.PmsConnect()
-        metadata = pms_connect.get_item_children(rating_key=rating_key,
-                                                 media_type=media_type)
+        database = webstate.request.database_work.run
+        pms_connect = await database(pmsconnect.PmsConnect)
+        metadata = await pms_connect.get_item_children_async(
+            webstate.request.interactive_plex_client, webstate.run_blocking, database, rating_key=rating_key, media_type=media_type
+        )
 
         if metadata:
             return metadata
@@ -4941,7 +4985,8 @@ class WebInterface(object):
             if notifier_id:
                 data['notifier_id'] = notifier_id
 
-            plexpy.NOTIFY_QUEUE.put(data)
+            if not notification_handler.enqueue_manual_notification(data):
+                return {'result': 'error', 'message': 'Notification queue is full.'}
             return {'result': 'success', 'message': 'Notification queued.'}
 
         else:
@@ -4988,6 +5033,7 @@ class WebInterface(object):
             ```
         """
         webstate.response.headers['Cache-Control'] = 'max-age=2592000'  # 30 days
+        database_work = webstate.request.database_work
 
         if isinstance(img, str) and img.startswith('interfaces/default/images'):
             resource_dir = os.path.join(plexpy.PROG_DIR, 'data/interfaces/default/images')
@@ -5019,7 +5065,7 @@ class WebInterface(object):
                 img = '/library/metadata/{}/thumb'.format(rating_key)
 
         if img and img.lower().startswith('http'):
-            if not await webstate.run_blocking(WebInterface._is_stored_image, img, rating_key):
+            if not await database_work.run(WebInterface._is_stored_image, img, rating_key):
                 logger.warn('Unknown image URL received.')
                 if fallback in common.DEFAULT_IMAGES:
                     fp = os.path.join(plexpy.PROG_DIR, 'data', common.DEFAULT_IMAGES[fallback])
@@ -5044,11 +5090,12 @@ class WebInterface(object):
             if rating_key != img_rating_key:
                 rating_key = img_rating_key
 
-        img_hash = await webstate.run_blocking(notification_handler.set_hash_image_info,
-            img=img, rating_key=rating_key, width=width, height=height,
-            opacity=opacity, background=background, blur=blur, fallback=fallback,
-            add_to_db=(return_hash and not img.lower().startswith('http'))
-        )
+        hash_info = dict(img=img, rating_key=rating_key, width=width, height=height,
+                         opacity=opacity, background=background, blur=blur, fallback=fallback)
+        if return_hash and not img.lower().startswith('http'):
+            img_hash = await database_work.run(notification_handler.set_hash_image_info, **hash_info)
+        else:
+            img_hash = notification_handler.set_hash_image_info(add_to_db=False, **hash_info)
 
         if return_hash:
             return {'img_hash': img_hash}
@@ -5062,44 +5109,80 @@ class WebInterface(object):
 
         clip = helpers.bool_true(clip)
         refresh = helpers.bool_true(refresh)
+        cacheable = plexpy.CONFIG.CACHE_IMAGES and 'indexes' not in img
+        content_type = 'image/jpeg' if img_format == 'jpg' else 'image/png'
 
-        try:
-            if not plexpy.CONFIG.CACHE_IMAGES or refresh or 'indexes' in img:
-                raise NotFound
-
-            return await webstate.run_blocking(serve_file, path=ffp,
-                                      content_type='image/jpeg' if img_format == 'jpg' else 'image/png')
-
-        except NotFound:
-            # the image does not exist, download it from pms
+        if cacheable and not refresh:
             try:
-                pms_connect = await webstate.run_blocking(pmsconnect.PmsConnect)
-                result = await pms_connect.get_image_async(
-                    webstate.request.plex_client, img=img, width=width, height=height, opacity=opacity,
-                    background=background, blur=blur, img_format=img_format, clip=clip, refresh=refresh,
-                )
+                return await webstate.run_blocking(serve_file, path=ffp, content_type=content_type)
+            except NotFound:
+                pass
 
-                if result and result[0]:
-                    webstate.response.headers['Content-type'] = result[1]
-                    if plexpy.CONFIG.CACHE_IMAGES and 'indexes' not in img:
-                        await webstate.run_blocking(_cache_plex_image, ffp, result[0])
+        overloaded = False
+        deadline = None
+        try:
+            pms_connect = await database_work.run(pmsconnect.PmsConnect)
+            image_options = dict(img=img, width=width, height=height, opacity=opacity, background=background,
+                                 blur=blur, img_format=img_format, clip=clip, refresh=refresh)
+            key = pms_connect.image_request_key(**image_options)
+            client = webstate.request.plex_client
+            started_at = webstate.request.started_at
+            if started_at is None:
+                started_at = get_running_loop().time()
+            deadline = started_at + pms_connect.timeout
+            result = await webstate.request.artwork.fetch(
+                key, lambda: pms_connect.get_image_async(client, **image_options),
+                deadline=deadline,
+                wait_for_disconnect=webstate.request.wait_for_disconnect,
+            )
+            if result and result[0]:
+                if cacheable:
+                    await webstate.run_blocking(_cache_plex_image, ffp, result[0])
+                webstate.response.headers['Content-Type'] = result[1]
+                return result[0]
+        except (ClientDisconnect, webstate.HTTPError):
+            raise
+        except (ArtworkQueueFull, TimeoutError):
+            overloaded = True
+        except Exception:
+            logger.debug("PMS artwork request failed.", exc_info=True)
 
-                    return result[0]
-                else:
-                    raise Exception('PMS image request failed')
+        no_store = "max-age=0,no-cache,no-store"
+        webstate.response.headers['Cache-Control'] = no_store
+        if overloaded and cacheable and deadline is not None:
+            # A refresh or another request may already have published a usable copy.
+            workers = webstate.request.workers
+            if workers is not None:
+                check = partial(workers.run, serve_file, path=ffp, content_type=content_type)
+                try:
+                    cached = await webstate.request.artwork.try_cached(check, deadline=deadline)
+                except (NotFound, WorkerBusy):
+                    cached = None
+                if cached is not None:
+                    name = fallback if fallback in common.DEFAULT_IMAGES else 'poster'
+                    webstate.request.file_overload_response = _artwork_placeholder(name)
+                    return cached
 
-            except Exception as e:
-                logger.warn("Failed to get image %s, falling back to %s." % (img, fallback))
-                webstate.response.headers['Cache-Control'] = "max-age=0,no-cache,no-store"
-                if fallback in common.DEFAULT_IMAGES:
-                    fbi = common.DEFAULT_IMAGES[fallback]
-                    fp = os.path.join(plexpy.PROG_DIR, 'data', fbi)
-                    return await webstate.run_blocking(serve_file, path=fp, content_type='image/png')
-                elif fallback:
-                    return await WebInterface.real_pms_image_proxy(
-                        self, img=fallback, rating_key=None, width=width, height=height,
-                        opacity=opacity, background=background, blur=blur, img_format=img_format,
-                        fallback=None, refresh=refresh, clip=clip, **kwargs)
+        static_fallback = fallback and fallback.startswith('interfaces/default/images')
+        if overloaded and fallback not in common.DEFAULT_IMAGES and not static_fallback:
+            fallback = 'poster'
+        if not overloaded:
+            logger.warn("Failed to get image %s, falling back to %s." % (img, fallback))
+        if fallback in common.DEFAULT_IMAGES:
+            placeholder = _artwork_placeholder(fallback)
+            if placeholder is not None and (overloaded or 'Range' not in webstate.request.headers):
+                return placeholder
+            fbi = common.DEFAULT_IMAGES[fallback]
+            fp = os.path.join(plexpy.PROG_DIR, 'data', fbi)
+            return await webstate.run_blocking(serve_file, path=fp, content_type='image/png')
+        if fallback:
+            result = await WebInterface.real_pms_image_proxy(
+                self, img=fallback, rating_key=None, width=width, height=height,
+                opacity=opacity, background=background, blur=blur, img_format=img_format,
+                fallback=None, refresh=refresh, clip=clip, **kwargs)
+            if overloaded:
+                webstate.response.headers['Cache-Control'] = no_store
+            return result
 
     @staticmethod
     def _is_stored_image(img, rating_key):
@@ -5146,7 +5229,8 @@ class WebInterface(object):
                 fp = os.path.join(plexpy.PROG_DIR, 'data', fbi)
                 return await webstate.run_blocking(serve_file, path=fp, content_type='image/png')
 
-            img_info = await webstate.run_blocking(notification_handler.get_hash_image_info, img_hash=img_hash)
+            img_info = await webstate.request.database_work.run(notification_handler.get_hash_image_info,
+                                                                img_hash=img_hash)
 
             if img_info:
                 # The hash identifies the image and its parameters. Pass only
@@ -5441,7 +5525,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi('search')
-    def search_results(self, query='', limit='', **kwargs):
+    async def search_results(self, query='', limit='', **kwargs):
         """ Get search results from the PMS.
 
             ```
@@ -5469,8 +5553,11 @@ class WebInterface(object):
                      }
             ```
         """
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_search_results(query=query, limit=limit)
+        database = webstate.request.database_work.run
+        pms_connect = await database(pmsconnect.PmsConnect)
+        result = await pms_connect.get_search_results_async(
+            webstate.request.interactive_plex_client, webstate.run_blocking, database, query=query, limit=limit
+        )
 
         if result:
             return result
@@ -5480,10 +5567,13 @@ class WebInterface(object):
 
     @webstate.expose
     @requireAuth()
-    def get_search_results_children(self, query='', limit='', media_type=None, season_index=None, **kwargs):
+    async def get_search_results_children(self, query='', limit='', media_type=None, season_index=None, **kwargs):
 
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_search_results(query=query, limit=limit)
+        database = webstate.request.database_work.run
+        pms_connect = await database(pmsconnect.PmsConnect)
+        result = await pms_connect.get_search_results_async(
+            webstate.request.interactive_plex_client, webstate.run_blocking, database, query=query, limit=limit
+        )
 
         if media_type:
             result['results_list'] = {media_type: result['results_list'][media_type]}
@@ -5492,30 +5582,30 @@ class WebInterface(object):
                                                 if season['media_index'] == season_index]
 
         if result:
-            return serve_template(template_name="info_search_results_list.html", data=result, title="Search Result List")
+            return await webstate.run_blocking(serve_template, template_name="info_search_results_list.html", data=result, title="Search Result List")
         else:
             logger.warn("Unable to retrieve data for get_search_results_children.")
-            return serve_template(template_name="info_search_results_list.html", data=None, title="Search Result List")
+            return await webstate.run_blocking(serve_template, template_name="info_search_results_list.html", data=None, title="Search Result List")
 
 
     ##### Update Metadata #####
 
     @webstate.expose
     @requireAuth(member_of("admin"))
-    def update_metadata(self, rating_key=None, query=None, update=False, **kwargs):
+    async def update_metadata(self, rating_key=None, query=None, update=False, **kwargs):
         query_string = query
         update = helpers.bool_true(update)
 
         data_factory = datafactory.DataFactory()
-        query = data_factory.get_search_query(rating_key=rating_key)
+        query = await webstate.request.database_work.run(data_factory.get_search_query, rating_key=rating_key)
         if query and query_string:
             query['query_string'] = query_string
 
         if query:
-            return serve_template(template_name="update_metadata.html", query=query, update=update, title="Info")
+            return await webstate.run_blocking(serve_template, template_name="update_metadata.html", query=query, update=update, title="Info")
         else:
             logger.warn("Unable to retrieve data for update_metadata.")
-            return serve_template(template_name="update_metadata.html", query=query, update=update, title="Info")
+            return await webstate.run_blocking(serve_template, template_name="update_metadata.html", query=query, update=update, title="Info")
 
     @webstate.expose
     @webstate.post_only
@@ -5623,10 +5713,10 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_pms_sessions_json(self, **kwargs):
+    async def get_pms_sessions_json(self, **kwargs):
         """ Get all the current sessions. """
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_sessions('json')
+        pms_connect = await webstate.run_blocking(pmsconnect.PmsConnect)
+        result = await pms_connect.get_sessions_async(webstate.request.interactive_plex_client, 'json')
 
         if result:
             return result
@@ -5638,7 +5728,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_metadata")
-    def get_metadata_details(self, rating_key='', **kwargs):
+    async def get_metadata_details(self, rating_key='', **kwargs):
         """ Get the metadata for a media item.
 
             ```
@@ -5847,8 +5937,11 @@ class WebInterface(object):
                      }
             ```
         """
-        pms_connect = pmsconnect.PmsConnect()
-        metadata = pms_connect.get_metadata_details(rating_key=rating_key)
+        database = webstate.request.database_work.run
+        pms_connect = await database(pmsconnect.PmsConnect)
+        metadata = await pms_connect.get_metadata_details_async(
+            webstate.request.interactive_plex_client, webstate.run_blocking, database, rating_key=rating_key
+        )
 
         if metadata:
             return metadata
@@ -5860,7 +5953,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_recently_added")
-    def get_recently_added_details(self, start='0', count='0', media_type='', section_id='', **kwargs):
+    async def get_recently_added_details(self, start='0', count='0', media_type='', section_id='', **kwargs):
         """ Get all items that where recently added to plex.
 
             ```
@@ -5944,8 +6037,9 @@ class WebInterface(object):
         if 'type' in kwargs:
             media_type = kwargs['type']
 
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_recently_added_details(start=start, count=count, media_type=media_type, section_id=section_id)
+        pms_connect = await webstate.request.database_work.run(pmsconnect.PmsConnect)
+        result = await pms_connect.get_recently_added_details_async(
+            webstate.request.interactive_plex_client, start=start, count=count, media_type=media_type, section_id=section_id)
 
         if result:
             return result
@@ -5956,11 +6050,11 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_friends_list(self, **kwargs):
+    async def get_friends_list(self, **kwargs):
         """ Get the friends list of the server owner for Plex.tv. """
 
-        plex_tv = plextv.PlexTV()
-        result = plex_tv.get_plextv_friends('json')
+        plex_tv = await webstate.run_blocking(plextv.PlexTV)
+        result = await plex_tv.get_plextv_friends_async(webstate.request.interactive_plex_client, 'json')
 
         if result:
             return result
@@ -5970,11 +6064,11 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_user_details(self, **kwargs):
+    async def get_user_details(self, **kwargs):
         """ Get all details about a the server's owner from Plex.tv. """
 
-        plex_tv = plextv.PlexTV()
-        result = plex_tv.get_plextv_user_details('json')
+        plex_tv = await webstate.run_blocking(plextv.PlexTV)
+        result = await plex_tv.get_plextv_user_details_async(webstate.request.interactive_plex_client, 'json')
 
         if result:
             return result
@@ -5984,11 +6078,11 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_server_list(self, **kwargs):
+    async def get_server_list(self, **kwargs):
         """ Find all servers published on Plex.tv """
 
-        plex_tv = plextv.PlexTV()
-        result = plex_tv.get_plextv_server_list('json')
+        plex_tv = await webstate.run_blocking(plextv.PlexTV)
+        result = await plex_tv.get_plextv_server_list_async(webstate.request.interactive_plex_client, 'json')
 
         if result:
             return result
@@ -5998,10 +6092,12 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_sync_lists(self, machine_id='', **kwargs):
+    async def get_sync_lists(self, machine_id='', **kwargs):
         """ Get all items that are currently synced from the PMS. """
-        plex_tv = plextv.PlexTV()
-        result = plex_tv.get_plextv_sync_lists(machine_id=machine_id, output_format='json')
+        plex_tv = await webstate.run_blocking(plextv.PlexTV)
+        result = await plex_tv.get_plextv_sync_lists_async(
+            webstate.request.interactive_plex_client, machine_id=machine_id, output_format='json',
+        )
 
         if result:
             return result
@@ -6011,9 +6107,9 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_servers(self, **kwargs):
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_server_list(output_format='json')
+    async def get_servers(self, **kwargs):
+        pms_connect = await webstate.run_blocking(pmsconnect.PmsConnect)
+        result = await pms_connect.get_server_list_async(webstate.request.interactive_plex_client, output_format='json')
 
         if result:
             return result
@@ -6024,7 +6120,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def get_servers_info(self, **kwargs):
+    async def get_servers_info(self, **kwargs):
         """ Get info about the PMS.
 
             ```
@@ -6045,8 +6141,8 @@ class WebInterface(object):
                      ]
             ```
         """
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_servers_info()
+        pms_connect = await webstate.run_blocking(pmsconnect.PmsConnect)
+        result = await pms_connect.get_servers_info_async(webstate.request.interactive_plex_client)
 
         if result:
             return result
@@ -6058,7 +6154,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def get_server_identity(self, **kwargs):
+    async def get_server_identity(self, **kwargs):
         """ Get info about the local server.
 
             ```
@@ -6076,8 +6172,8 @@ class WebInterface(object):
                      ]
             ```
         """
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_server_identity()
+        pms_connect = await webstate.run_blocking(pmsconnect.PmsConnect)
+        result = await pms_connect.get_server_identity_async(webstate.request.interactive_plex_client)
 
         if result:
             return result
@@ -6116,7 +6212,7 @@ class WebInterface(object):
     @requireAuth()
     @sanitize_out()
     @addtoapi()
-    def get_activity(self, session_key=None, session_id=None, **kwargs):
+    async def get_activity(self, session_key=None, session_id=None, **kwargs):
         """ Get the current activity on the PMS.
 
             ```
@@ -6415,7 +6511,7 @@ class WebInterface(object):
             ```
         """
         try:
-            result = get_current_activity_cached()
+            result = await get_current_activity_cached()
 
             if result:
                 if session_key:
@@ -6457,7 +6553,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi("get_libraries")
-    def get_full_libraries_list(self, **kwargs):
+    async def get_full_libraries_list(self, **kwargs):
         """ Get a list of all libraries on your server.
 
             ```
@@ -6484,8 +6580,8 @@ class WebInterface(object):
                      ]
             ```
         """
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_library_details()
+        pms_connect = await webstate.request.database_work.run(pmsconnect.PmsConnect)
+        result = await pms_connect.get_library_details_async(webstate.request.interactive_plex_client)
 
         if result:
             return result
@@ -6547,7 +6643,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @sanitize_out()
-    def get_synced_items(self, machine_id='', user_id='', **kwargs):
+    async def get_synced_items(self, machine_id='', user_id='', **kwargs):
         """ Get a list of synced items on the PMS.
 
             ```
@@ -6590,8 +6686,11 @@ class WebInterface(object):
                      ]
             ```
         """
-        plex_tv = plextv.PlexTV()
-        result = plex_tv.get_synced_items(machine_id=machine_id, user_id_filter=user_id)
+        database = webstate.request.database_work.run
+        plex_tv = await database(plextv.PlexTV)
+        result = await plex_tv.get_synced_items_async(
+            webstate.request.interactive_plex_client, database, machine_id=machine_id, user_id_filter=user_id
+        )
 
         if result:
             return result
@@ -6602,10 +6701,11 @@ class WebInterface(object):
     @webstate.expose
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def get_sync_transcode_queue(self, **kwargs):
+    async def get_sync_transcode_queue(self, **kwargs):
         """ Return details for currently syncing items. """
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_sync_transcode_queue(output_format='json')
+        pms_connect = await webstate.request.database_work.run(pmsconnect.PmsConnect)
+        result = await pms_connect.get_sync_transcode_queue_async(webstate.request.interactive_plex_client,
+                                                                 output_format='json')
 
         if result:
             return result
@@ -6828,7 +6928,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def get_pms_update(self, **kwargs):
+    async def get_pms_update(self, **kwargs):
         """ Check for updates to the Plex Media Server.
 
             ```
@@ -6855,15 +6955,18 @@ class WebInterface(object):
                      }
             ```
         """
-        plex_tv = plextv.PlexTV()
-        result = plex_tv.get_plex_update()
-        return result
+        database = webstate.request.database_work.run
+        plex_tv = await database(plextv.PlexTV)
+        pms_connect = await database(pmsconnect.PmsConnect)
+        return await plex_tv.get_plex_update_async(
+            webstate.request.interactive_plex_client, webstate.run_blocking, pms_connect
+        )
 
     @webstate.expose
     @webstate.json_out
     @requireAuth()
     @addtoapi()
-    def get_geoip_lookup(self, ip_address='', **kwargs):
+    async def get_geoip_lookup(self, ip_address='', **kwargs):
         """ Get the geolocation info for an IP address.
 
             ```
@@ -6897,8 +7000,8 @@ class WebInterface(object):
         if message:
             return {'result': 'error', 'message': message}
 
-        plex_tv = plextv.PlexTV()
-        geo_info = plex_tv.get_geoip_lookup(ip_address)
+        plex_tv = await webstate.request.database_work.run(plextv.PlexTV)
+        geo_info = await plex_tv.get_geoip_lookup_async(webstate.request.interactive_plex_client, ip_address)
         if geo_info:
             return {'result': 'success', 'data': geo_info}
         return {'result': 'error', 'message': 'Failed to lookup GeoIP info for address: %s' % ip_address}
@@ -6950,6 +7053,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
+    @webstate.database_read
     def get_newsletters(self, **kwargs):
         """ Get a list of configured newsletters.
 
@@ -6973,21 +7077,22 @@ class WebInterface(object):
                      ]
             ```
         """
-        result = newsletters.get_newsletters()
-        return result
+        return newsletters.get_newsletters()
 
     @webstate.expose
     @requireAuth(member_of("admin"))
-    def get_newsletters_table(self, **kwargs):
-        result = newsletters.get_newsletters()
-        return serve_template(template_name="newsletters_table.html", newsletters_list=result)
+    async def get_newsletters_table(self, **kwargs):
+        result = await webstate.request.database_work.run(newsletters.get_newsletters)
+        return await webstate.run_blocking(
+            serve_template, template_name="newsletters_table.html", newsletters_list=result
+        )
 
     @webstate.expose
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def delete_newsletter(self, newsletter_id=None, **kwargs):
+    async def delete_newsletter(self, newsletter_id=None, **kwargs):
         """ Remove a newsletter from the database.
 
             ```
@@ -7001,7 +7106,9 @@ class WebInterface(object):
                 None
             ```
         """
-        result = newsletters.delete_newsletter(newsletter_id=newsletter_id)
+        result = await webstate.request.database_work.run(
+            newsletters.delete_newsletter, newsletter_id=newsletter_id
+        )
         if result:
             return {'result': 'success', 'message': 'Newsletter deleted successfully.'}
         else:
@@ -7011,6 +7118,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
+    @webstate.database_read
     def get_newsletter_config(self, newsletter_id=None, **kwargs):
         """ Get the configuration for an existing newsletter agent.
 
@@ -7049,21 +7157,24 @@ class WebInterface(object):
                      }
             ```
         """
-        result = newsletters.get_newsletter_config(newsletter_id=newsletter_id, mask_passwords=True)
-        return result
+        return newsletters.get_newsletter_config(newsletter_id=newsletter_id, mask_passwords=True)
 
     @webstate.expose
     @requireAuth(member_of("admin"))
-    def get_newsletter_config_modal(self, newsletter_id=None, **kwargs):
-        result = newsletters.get_newsletter_config(newsletter_id=newsletter_id, mask_passwords=True)
-        return serve_template(template_name="newsletter_config.html", newsletter=result)
+    async def get_newsletter_config_modal(self, newsletter_id=None, **kwargs):
+        run_database = webstate.request.database_work.run
+        result = await run_database(newsletters.get_newsletter_config, newsletter_id=newsletter_id, mask_passwords=True)
+        notifier_list = await run_database(notifiers.get_notifiers)
+        return await webstate.run_blocking(
+            serve_template, template_name="newsletter_config.html", newsletter=result, notifier_list=notifier_list
+        )
 
     @webstate.expose
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def add_newsletter_config(self, agent_id=None, **kwargs):
+    async def add_newsletter_config(self, agent_id=None, **kwargs):
         """ Add a new newsletter agent.
 
             ```
@@ -7077,7 +7188,9 @@ class WebInterface(object):
                 newsletter_id (int):      The ID of the new newsletter agent
             ```
         """
-        result = newsletters.add_newsletter_config(agent_id=agent_id, **kwargs)
+        result = await webstate.request.database_work.run(
+            newsletters.add_newsletter_config, agent_id=agent_id, **kwargs
+        )
 
         if result:
             return {'result': 'success', 'message': 'Added newsletter.', 'newsletter_id': result}
@@ -7089,7 +7202,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def set_newsletter_config(self, newsletter_id=None, **kwargs):
+    async def set_newsletter_config(self, newsletter_id=None, **kwargs):
         """ Configure an existing newsletter agent.
 
             ```
@@ -7103,7 +7216,9 @@ class WebInterface(object):
                 None
             ```
         """
-        result = newsletters.set_newsletter_config(newsletter_id=newsletter_id, **kwargs)
+        result = await webstate.request.database_work.run(
+            newsletters.set_newsletter_config, newsletter_id=newsletter_id, **kwargs
+        )
 
         if result:
             return {'result': 'success', 'message': 'Saved newsletter.'}
@@ -7114,7 +7229,7 @@ class WebInterface(object):
     @webstate.post_only
     @webstate.json_out
     @requireAuth(member_of("admin"))
-    def send_newsletter(self, newsletter_id=None, subject='', body='', message='', notify_action='', **kwargs):
+    async def send_newsletter(self, newsletter_id=None, subject='', body='', message='', notify_action='', **kwargs):
         """ Send a newsletter using Tautulli.
 
             ```
@@ -7133,16 +7248,18 @@ class WebInterface(object):
         test = 'test ' if notify_action == 'test' else ''
 
         if newsletter_id:
-            newsletter = newsletters.get_newsletter_config(newsletter_id=newsletter_id)
+            newsletter = await webstate.request.database_work.run(
+                newsletters.get_newsletter_config, newsletter_id=newsletter_id, load_config_options=False
+            )
 
             if newsletter:
                 logger.info("Sending %s%s newsletter." % (test, newsletter['agent_label']))
-                newsletter_handler.add_newsletter_each(newsletter_id=newsletter_id,
-                                                       notify_action=notify_action,
-                                                       subject=subject,
-                                                       body=body,
-                                                       message=message,
-                                                        **kwargs)
+                queued = newsletter_handler.add_newsletter_each(
+                    newsletter_id=newsletter_id, notify_action=notify_action,
+                    subject=subject, body=body, message=message, **kwargs
+                )
+                if queued is False:
+                    return {'result': 'error', 'message': 'Newsletter queue is full.'}
                 return {'result': 'success', 'message': 'Newsletter queued.'}
             else:
                 logger.warn("Unable to send %snewsletter, invalid newsletter_id %r." % (test, newsletter_id))
@@ -7196,8 +7313,10 @@ class WebInterface(object):
                 newsletter_id_name = None
                 newsletter_uuid = args[0]
 
-            return await webstate.run_blocking(newsletter_handler.get_newsletter, newsletter_uuid=newsletter_uuid,
-                                      newsletter_id_name=newsletter_id_name)
+            return await newsletter_handler.get_newsletter(
+                webstate.request.database_work.run, webstate.run_blocking,
+                newsletter_uuid=newsletter_uuid, newsletter_id_name=newsletter_id_name
+            )
 
     @webstate.expose
     @requireAuth(member_of("admin"))
@@ -7209,30 +7328,35 @@ class WebInterface(object):
 
     @webstate.expose
     @requireAuth(member_of("admin"))
-    def real_newsletter(self, newsletter_id=None, start_date=None, end_date=None,
+    async def real_newsletter(self, newsletter_id=None, start_date=None, end_date=None,
                         preview=False, raw=False, **kwargs):
         if newsletter_id and newsletter_id != 'None':
-            newsletter = newsletters.get_newsletter_config(newsletter_id=newsletter_id)
+            state = webstate.request
+            run_database = state.database_work.run
+            newsletter = await run_database(
+                newsletters.get_newsletter_config, newsletter_id=newsletter_id, load_config_options=False
+            )
 
             if newsletter:
-                newsletter_agent = newsletters.get_agent_class(agent_id=newsletter['agent_id'],
-                                                               config=newsletter['config'],
-                                                               email_config=newsletter['email_config'],
-                                                               newsletter_id=newsletter_id,
-                                                               newsletter_id_name=newsletter['id_name'],
-                                                               start_date=start_date,
-                                                               end_date=end_date,
-                                                               subject=newsletter['subject'],
-                                                               body=newsletter['body'],
-                                                               message=newsletter['message'])
-                preview = helpers.bool_true(preview)
-                raw = helpers.bool_true(raw)
+                newsletter_agent = await run_database(
+                    newsletters.get_agent_class, agent_id=newsletter['agent_id'],
+                    config=newsletter['config'], email_config=newsletter['email_config'],
+                    newsletter_id=newsletter_id, newsletter_id_name=newsletter['id_name'],
+                    start_date=start_date, end_date=end_date, subject=newsletter['subject'],
+                    body=newsletter['body'], message=newsletter['message']
+                )
+                await newsletter_agent.prepare(
+                    state.interactive_plex_client, state.integration_client,
+                    run_database, webstate.run_blocking, webstate.run_external, preview=helpers.bool_true(preview)
+                )
 
-                if raw:
+                if helpers.bool_true(raw):
                     webstate.response.headers['Content-Type'] = 'application/json;charset=UTF-8'
-                    return json.dumps(newsletter_agent.raw_data(preview=preview)).encode('utf-8')
+                    return await webstate.run_blocking(
+                        lambda: json.dumps(newsletter_agent.raw_data()).encode('utf-8')
+                    )
 
-                return newsletter_agent.generate_newsletter(preview=preview)
+                return await webstate.run_blocking(newsletter_agent.generate_newsletter)
 
             logger.warn("Failed to retrieve newsletter: Invalid newsletter_id %s" % newsletter_id)
             return "Failed to retrieve newsletter: invalid newsletter_id parameter"
@@ -7271,13 +7395,13 @@ class WebInterface(object):
         if args or kwargs:
             if not webstate.request.path_info == '/api/v2' and plexpy.AUTH_ENABLED:
                 webstate.request.auth_require = []
-                await webstate.run_blocking(check_auth)
+                await webstate.request.database_work.run(check_auth)
 
             if 'database' in (args[:1] or kwargs.get('check')):
                 # quick_check on its own connection: a full
                 # integrity_check held the database lock for the
                 # duration of a whole-file scan while monitors polled
-                result = await webstate.run_blocking(database.quick_check_cached)
+                result = await webstate.request.database_work.run_background(database.quick_check_cached)
                 status['integrity_check'] = result['quick_check'] if result else 'error'
                 if status['integrity_check'] == 'ok':
                     status['message'] = 'Database ok'
@@ -7452,7 +7576,7 @@ class WebInterface(object):
     @webstate.json_out
     @requireAuth(member_of("admin"))
     @addtoapi()
-    def export_metadata(self, section_id=None, user_id=None, rating_key=None, file_format='csv',
+    async def export_metadata(self, section_id=None, user_id=None, rating_key=None, file_format='csv',
                         metadata_level=1, media_info_level=1,
                         thumb_level=0, art_level=0, logo_level=0, squareArt_level=0, theme_level=0,
                         custom_fields='', export_type='all', individual_files=False, **kwargs):
@@ -7485,7 +7609,7 @@ class WebInterface(object):
             ```
         """
         individual_files = helpers.bool_true(individual_files)
-        result = exporter.Export(section_id=section_id,
+        result = await exporter.Export(section_id=section_id,
                                  user_id=user_id,
                                  rating_key=rating_key,
                                  file_format=file_format,
@@ -7498,7 +7622,7 @@ class WebInterface(object):
                                  theme_level=theme_level,
                                  custom_fields=custom_fields,
                                  export_type=export_type,
-                                 individual_files=individual_files).export()
+                                 individual_files=individual_files).export(plexpy._BACKGROUND_JOBS)
 
         if isinstance(result, int):
             return {'result': 'success', 'message': 'Metadata export has started.', 'export_id': result}

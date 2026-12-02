@@ -15,6 +15,7 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import os
 import ssl
 import threading
@@ -23,6 +24,7 @@ import uvicorn
 
 import plexpy
 from plexpy import logger
+from plexpy.executor import BoundedThreadPool, SHUTDOWN_TIMEOUT
 from plexpy.helpers import create_https_certificates
 
 
@@ -37,6 +39,10 @@ class _Server(uvicorn.Server):
         self.thread = threading.Thread(target=self.run, name='Tautulli Web Server', daemon=True)
 
     async def startup(self, sockets=None):
+        # asyncio's native connections can still submit DNS lookups to the
+        # loop executor. Bound that downstream queue separately from HTTP.
+        asyncio.get_running_loop().set_default_executor(
+            BoundedThreadPool(max_workers=32, thread_name_prefix='Web I/O'))
         await super().startup(sockets)
         self.ready.set()
 
@@ -71,6 +77,7 @@ def start():
     try:
         from plexpy.webapp import create_app
 
+        logger.start_async()
         context = _ssl_context()
         app = create_app(options)
         config = uvicorn.Config(
@@ -111,7 +118,7 @@ def start():
         raise SystemExit(1) from error
 
 
-def stop():
+def stop(*, timeout=SHUTDOWN_TIMEOUT):
     global _server
     server = _server
     if server is None:
@@ -119,7 +126,9 @@ def stop():
 
     logger.info("Tautulli WebStart :: Stopping Tautulli web server...")
     server.should_exit = True
-    server.thread.join()
+    server.thread.join(timeout)
+    if server.thread.is_alive():
+        raise TimeoutError('Web server did not finish shutting down')
     _server = None
 
 

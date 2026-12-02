@@ -29,7 +29,7 @@ import plexpy
 from plexpy import logger
 from plexpy.database import MonitorDatabase
 from plexpy.helpers import hash_pms_uuid, timestamp
-from plexpy.users import Users, refresh_users
+from plexpy.users import Users, refresh_users_async
 from plexpy.plextv import PlexTV
 
 
@@ -37,77 +37,52 @@ JWT_ALGORITHM = 'HS256'
 JWT_COOKIE_NAME = 'tautulli_token_'
 
 
-def plex_user_login(token=None, headers=None):
-    user_token = None
-    user_id = None
-
-    # Try to login to Plex.tv to check if the user has a valid account
-    if token:
-        plex_tv = PlexTV(token=token, headers=headers)
-        plex_user = plex_tv.get_plex_account_details()
-        if plex_user:
-            user_token = token
-            user_id = plex_user['user_id']
-    else:
+async def plex_user_login(token=None, headers=None):
+    if not token:
         return None
 
-    if user_token and user_id:
-        # Try to retrieve the user from the database.
-        # Also make sure guest access is enabled for the user and the user is not deleted or archived.
-        user_data = Users()
-        user_details = user_data.get_details(user_id=user_id)
-        if user_id != str(user_details['user_id']):
-            # The user is not in the database.
-            logger.warn("Tautulli WebAuth :: Plex user '%s' is not a Tautulli user." % plex_user['username'])
-            return None
-        elif plexpy.CONFIG.HTTP_PLEX_ADMIN and user_details['is_admin']:
-            # Plex admin login
-            return user_details, 'admin'
-        elif not user_details['allow_guest'] or user_details['deleted_user'] or user_details['is_archived']:
-            # Guest access is disabled or the user is deleted or archived.
-            logger.warn("Tautulli WebAuth :: Guest access is not allowed for user '%s'." % user_details['username'])
-            return None
-
-        # Stop here if guest access is not enabled
-        if not plexpy.CONFIG.ALLOW_GUEST_ACCESS:
-            logger.warn("Tautulli WebAuth :: Guest access is disabled. User '%s' cannot log in." % user_details['username'])
-            return None
-
-        # The user is in the database, and guest access is enabled, so try to retrieve a server token.
-        # If a server token is returned, then the user is a valid friend of the server.
-        plex_tv = PlexTV(token=user_token, headers=headers)
-        server_token = plex_tv.get_server_token()
-        if server_token:
-
-            # Register the new user / update the access tokens.
-            monitor_db = MonitorDatabase()
-            try:
-                logger.debug("Tautulli WebAuth :: Registering token for user '%s' in the database."
-                             % user_details['username'])
-                result = monitor_db.action("UPDATE users SET server_token = ? WHERE user_id = ?",
-                                           [server_token, user_details['user_id']])
-
-                if result:
-                    # Refresh the users list to make sure we have all the correct permissions.
-                    refresh_users()
-                    # Successful login
-                    return user_details, 'guest'
-                else:
-                    logger.warn("Tautulli WebAuth :: Unable to register user '%s' in database."
-                                % user_details['username'])
-                    return None
-            except Exception as e:
-                logger.exception("Tautulli WebAuth :: Unable to register user '%s' in database: %s."
-                                 % (user_details['username'], e))
-                return None
-        else:
-            logger.warn("Tautulli WebAuth :: Unable to retrieve Plex.tv server token for user '%s'."
-                        % user_details['username'])
-            return None
-
-    elif token:
+    client = webstate.request.interactive_plex_client
+    run_database = webstate.request.database_work.run
+    plex_tv = PlexTV(token=token, headers=headers)
+    plex_user = await plex_tv.get_plex_account_details(client)
+    if not plex_user or not plex_user['user_id']:
         logger.warn("Tautulli WebAuth :: Unable to retrieve Plex.tv user token for Plex OAuth.")
         return None
+
+    user_id = plex_user['user_id']
+    user_details = await Users().get_details_async(client, run_database, user_id=user_id)
+    if user_id != str(user_details['user_id']):
+        logger.warn("Tautulli WebAuth :: Plex user '%s' is not a Tautulli user.", plex_user['username'])
+        return None
+    if plexpy.CONFIG.HTTP_PLEX_ADMIN and user_details['is_admin']:
+        return user_details, 'admin'
+    if not user_details['allow_guest'] or user_details['deleted_user'] or user_details['is_archived']:
+        logger.warn("Tautulli WebAuth :: Guest access is not allowed for user '%s'.", user_details['username'])
+        return None
+    if not plexpy.CONFIG.ALLOW_GUEST_ACCESS:
+        logger.warn("Tautulli WebAuth :: Guest access is disabled. User '%s' cannot log in.", user_details['username'])
+        return None
+
+    server_token = await plex_tv.get_server_token(client)
+    if not server_token:
+        logger.warn("Tautulli WebAuth :: Unable to retrieve Plex.tv server token for user '%s'.",
+                    user_details['username'])
+        return None
+
+    try:
+        logger.debug("Tautulli WebAuth :: Registering token for user '%s' in the database.", user_details['username'])
+        if await run_database(_register_server_token, user_id, server_token):
+            # Refresh the user's shared permissions before issuing a session.
+            await refresh_users_async(client, run_database)
+            return user_details, 'guest'
+        logger.warn("Tautulli WebAuth :: Unable to register user '%s' in database.", user_details['username'])
+    except Exception:
+        logger.exception("Tautulli WebAuth :: Unable to register user '%s' in database.", user_details['username'])
+
+
+def _register_server_token(user_id, server_token):
+    return bool(MonitorDatabase().action("UPDATE users SET server_token = ? WHERE user_id = ?",
+                                         [server_token, user_id]))
 
 
 def tautulli_login_disabled():
@@ -117,18 +92,19 @@ def tautulli_login_disabled():
                 and plexpy.CONFIG.FIRST_RUN_COMPLETE)
 
 
-def check_credentials(username=None, password=None, token=None, admin_login='0', headers=None):
+async def check_credentials(username=None, password=None, token=None, admin_login='0', headers=None):
     """Verifies credentials for username and password.
     Returns True and the user group on success or False and no user group"""
 
     if username and password and not tautulli_login_disabled():
         if plexpy.CONFIG.HTTP_PASSWORD:
             user_details = {'user_id': None, 'username': username}
-            if username == plexpy.CONFIG.HTTP_USERNAME and check_hash(password, plexpy.CONFIG.HTTP_PASSWORD):
+            if username == plexpy.CONFIG.HTTP_USERNAME and await webstate.run_blocking(
+                    check_hash, password, plexpy.CONFIG.HTTP_PASSWORD):
                 return True, user_details, 'admin'
 
     if plexpy.CONFIG.HTTP_PLEX_ADMIN or (not admin_login == '1' and plexpy.CONFIG.ALLOW_GUEST_ACCESS):
-        plex_login = plex_user_login(token=token, headers=headers)
+        plex_login = await plex_user_login(token=token, headers=headers)
         if plex_login is not None:
             return True, plex_login[0], plex_login[1]
 
@@ -334,13 +310,13 @@ class AuthController(object):
         return self.get_loginform(redirect_uri=redirect_uri)
 
     @webstate.expose
-    def logout(self, redirect_uri='', *args, **kwargs):
+    async def logout(self, redirect_uri='', *args, **kwargs):
         self.check_auth_enabled()
 
-        payload = check_jwt_token()
+        run_database = webstate.request.database_work.run
+        payload = await run_database(check_jwt_token)
         if payload:
-            self.on_logout(username=payload['user'],
-                           user_group=payload['user_group'])
+            await run_database(self.on_logout, username=payload['user'], user_group=payload['user_group'])
 
         jwt_cookie = jwt_cookie_name()
         webstate.response.cookie[jwt_cookie] = ''
@@ -362,9 +338,10 @@ class AuthController(object):
     @webstate.expose
     @webstate.post_only
     @webstate.json_out
-    def signin(self, username=None, password=None, token=None, remember_me='0', admin_login='0', *args, **kwargs):
+    async def signin(self, username=None, password=None, token=None, remember_me='0', admin_login='0', *args, **kwargs):
         ip_address = webstate.request.remote.ip
-        rate_limit = check_rate_limit(ip_address)
+        run_database = webstate.request.database_work.run
+        rate_limit = await run_database(check_rate_limit, ip_address)
 
         if rate_limit:
             logger.debug("Tautulli WebAuth :: Too many incorrect login attempts from '%s'." % ip_address,
@@ -376,11 +353,8 @@ class AuthController(object):
 
         error_message = {'status': 'error', 'message': 'Invalid credentials.'}
 
-        valid_login, user_details, user_group = check_credentials(username=username,
-                                                                  password=password,
-                                                                  token=token,
-                                                                  admin_login=admin_login,
-                                                                  headers=kwargs)
+        valid_login, user_details, user_group = await check_credentials(
+            username=username, password=password, token=token, admin_login=admin_login, headers=kwargs)
 
         if valid_login:
             time_delta = timedelta(days=30) if remember_me == '1' else timedelta(minutes=60)
@@ -395,13 +369,9 @@ class AuthController(object):
 
             jwt_token = jwt.encode(payload, plexpy.CONFIG.JWT_SECRET, algorithm=JWT_ALGORITHM)
 
-            self.on_login(username=user_details['username'],
-                          user_id=user_details['user_id'],
-                          user_group=user_group,
-                          success=True,
-                          oauth=bool(token),
-                          expiry=expiry,
-                          jwt_token=jwt_token)
+            await run_database(self.on_login, username=user_details['username'],
+                               user_id=user_details['user_id'], user_group=user_group,
+                               success=True, oauth=bool(token), expiry=expiry, jwt_token=jwt_token)
 
             jwt_cookie = jwt_cookie_name()
             webstate.response.cookie[jwt_cookie] = jwt_token
@@ -416,7 +386,7 @@ class AuthController(object):
             return {'status': 'success', 'token': jwt_token, 'uuid': hash_pms_uuid()}
 
         elif token:
-            self.on_login(username='Plex OAuth', oauth=True)
+            await run_database(self.on_login, username='Plex OAuth', oauth=True)
             logger.warn("Tautulli WebAuth :: Invalid Plex OAuth login attempt from IP '%s'." % ip_address,
                         extra={'keep_ip': bool(plexpy.CONFIG.LOG_LOGIN_IP)})
             webstate.response.status = 401
@@ -424,7 +394,7 @@ class AuthController(object):
 
         else:
             username = username or ''
-            self.on_login(username=username)
+            await run_database(self.on_login, username=username)
             login_type = 'admin' if admin_login == '1' else 'user'
             logger.warn("Tautulli WebAuth :: Invalid %s login attempt from %r at IP '%s'." % (login_type, username, ip_address),
                         extra={'keep_ip': bool(plexpy.CONFIG.LOG_LOGIN_IP)})

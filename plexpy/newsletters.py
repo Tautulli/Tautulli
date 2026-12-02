@@ -33,7 +33,7 @@ from plexpy import libraries
 from plexpy import logger
 from plexpy import newsletter_handler
 from plexpy import pmsconnect
-from plexpy.notifiers import send_notification, EMAIL
+from plexpy.notifiers import EMAIL, get_notifier_config, send_notification
 
 
 AGENT_IDS = {
@@ -205,72 +205,73 @@ def add_newsletter_config(agent_id=None, **kwargs):
 
 
 def set_newsletter_config(newsletter_id=None, **kwargs):
-    newsletter = get_newsletter_config(newsletter_id=newsletter_id)
-    if not newsletter:
-        logger.error("Tautulli Newsletters :: Unable to update newsletter agent: invalid newsletter_id %s."
-                     % newsletter_id)
-        return False
+    # Apply the saved schedule before another writer can supersede this update.
+    with database.db_lock:
+        newsletter = get_newsletter_config(newsletter_id=newsletter_id, load_config_options=False)
+        if not newsletter:
+            logger.error("Tautulli Newsletters :: Unable to update newsletter agent: invalid newsletter_id %s."
+                         % newsletter_id)
+            return False
 
-    config_prefix = 'newsletter_config_'
-    email_config_prefix = 'newsletter_email_'
+        config_prefix = 'newsletter_config_'
+        email_config_prefix = 'newsletter_email_'
 
-    newsletter_config = {k[len(config_prefix):]: kwargs.pop(k)
-                         for k in list(kwargs.keys()) if k.startswith(config_prefix)}
-    email_config = {k[len(email_config_prefix):]: kwargs.pop(k)
-                    for k in list(kwargs.keys()) if k.startswith(email_config_prefix)}
+        newsletter_config = {k[len(config_prefix):]: kwargs.pop(k)
+                             for k in list(kwargs.keys()) if k.startswith(config_prefix)}
+        email_config = {k[len(email_config_prefix):]: kwargs.pop(k)
+                        for k in list(kwargs.keys()) if k.startswith(email_config_prefix)}
 
-    for cfg in newsletter['config']:
-        if cfg in newsletter_config:
-            newsletter['config'][cfg] = newsletter_config[cfg]
+        for cfg in newsletter['config']:
+            if cfg in newsletter_config:
+                newsletter['config'][cfg] = newsletter_config[cfg]
 
-    for cfg in newsletter['email_config']:
-        if cfg in email_config:
-            # Check for a password config keys and a blank password from the HTML form
-            # so we don't overwrite the existing password with a blank value
-            if 'password' in cfg and email_config[cfg] == '    ':
-                continue
-            newsletter['email_config'][cfg] = email_config[cfg]
+        for cfg in newsletter['email_config']:
+            if cfg in email_config:
+                # Check for a password config keys and a blank password from the HTML form
+                # so we don't overwrite the existing password with a blank value
+                if 'password' in cfg and email_config[cfg] == '    ':
+                    continue
+                newsletter['email_config'][cfg] = email_config[cfg]
 
+        if 'id_name' in kwargs:
+            newsletter['id_name'] = kwargs['id_name']
+        if 'friendly_name' in kwargs:
+            newsletter['friendly_name'] = kwargs['friendly_name']
+        if 'subject' in kwargs:
+            newsletter['subject'] = kwargs['subject']
+        if 'body' in kwargs:
+            newsletter['body'] = kwargs['body']
+        if 'message' in kwargs:
+            newsletter['message'] = kwargs['message']
+        if cron := kwargs.get('cron'):
+            newsletter['cron'] = cron
+        if active := kwargs.get('active'):
+            newsletter['active'] = active
 
-    if 'id_name' in kwargs:
-        newsletter['id_name'] = kwargs['id_name']
-    if 'friendly_name' in kwargs:
-        newsletter['friendly_name'] = kwargs['friendly_name']
-    if 'subject' in kwargs:
-        newsletter['subject'] = kwargs['subject']
-    if 'body' in kwargs:
-        newsletter['body'] = kwargs['body']
-    if 'message' in kwargs:
-        newsletter['message'] = kwargs['message']
-    if cron := kwargs.get('cron'):
-        newsletter['cron'] = cron
-    if active := kwargs.get('active'):
-        newsletter['active'] = active
+        keys = {'id': newsletter_id}
+        values = {
+            'id_name': newsletter['id_name'],
+            'friendly_name': newsletter['friendly_name'],
+            'newsletter_config': json.dumps(newsletter['config']),
+            'email_config': json.dumps(newsletter['email_config']),
+            'subject': newsletter['subject'],
+            'body': newsletter['body'],
+            'message': newsletter['message'],
+            'cron': newsletter['cron'],
+            'active': newsletter['active']
+        }
 
-    keys = {'id': newsletter_id}
-    values = {
-        'id_name': newsletter['id_name'],
-        'friendly_name': newsletter['friendly_name'],
-        'newsletter_config': json.dumps(newsletter['config']),
-        'email_config': json.dumps(newsletter['email_config']),
-        'subject': newsletter['subject'],
-        'body': newsletter['body'],
-        'message': newsletter['message'],
-        'cron': newsletter['cron'],
-        'active': newsletter['active']
-    }
-
-    db = database.MonitorDatabase()
-    try:
-        db.upsert(table_name='newsletters', key_dict=keys, value_dict=values)
-        logger.info("Tautulli Newsletters :: Updated newsletter agent: %s (newsletter_id %s)."
-                    % (newsletter['agent_label'], newsletter_id))
-        newsletter_handler.schedule_newsletters(newsletter_id=newsletter_id)
-        blacklist_logger()
-        return True
-    except Exception as e:
-        logger.exception("Tautulli Newsletters :: Unable to update newsletter agent: %s." % e)
-        return False
+        db = database.MonitorDatabase()
+        try:
+            db.upsert(table_name='newsletters', key_dict=keys, value_dict=values)
+            logger.info("Tautulli Newsletters :: Updated newsletter agent: %s (newsletter_id %s)."
+                        % (newsletter['agent_label'], newsletter_id))
+            newsletter_handler.schedule_newsletters(newsletter_id=newsletter_id)
+            blacklist_logger()
+            return True
+        except Exception as e:
+            logger.exception("Tautulli Newsletters :: Unable to update newsletter agent: %s." % e)
+            return False
 
 
 def blacklist_logger():
@@ -413,6 +414,7 @@ class Newsletter(object):
         self.filepath = ''
 
         self.data = {}
+        self.newsletter_libraries = []
         self.newsletter = None
 
         self.is_preview = False
@@ -440,25 +442,24 @@ class Newsletter(object):
 
         return new_config
 
-    def retrieve_data_and_build_text(self):
-        self.retrieve_data()
+    async def prepare(self, plex_client, integration_client, run_database, run_files, run_legacy, *, preview=False):
+        self.is_preview = preview
+        await self.retrieve_data(plex_client, integration_client, run_database, run_files, run_legacy)
+        await run_files(self.build_text_and_filename)
+
+    def build_text_and_filename(self):
         self.parameters = self.build_params()
         self.subject_formatted, self.body_formatted, self.message_formatted = self.build_text()
         self.filename_formatted = self.build_filename()
         self.filepath = self.validate_filepath()
 
-    def retrieve_data(self):
+    async def retrieve_data(self, plex_client, integration_client, run_database, run_files, run_legacy):
         pass
 
     def _has_data(self):
         return False
 
-    def raw_data(self, preview=False):
-        if preview:
-            self.is_preview = True
-
-        self.retrieve_data_and_build_text()
-
+    def raw_data(self):
         # Convert CustomArrow to string
         from plexpy.notification_handler import CustomArrow
         parameters = {k: str(v) if isinstance(v, CustomArrow) else v for k, v in self.parameters.items()}
@@ -467,15 +468,7 @@ class Newsletter(object):
                 'parameters': parameters,
                 'data': self.data}
 
-    def generate_newsletter(self, preview=False):
-        if preview:
-            self.is_preview = True
-
-        self.retrieve_data_and_build_text()
-
-        return self._generate_newsletter()
-
-    def _generate_newsletter(self):
+    def generate_newsletter(self):
         logger.info("Tautulli Newsletters :: Generating newsletter%s." % (' preview' if self.is_preview else ''))
 
         newsletter_rendered, self.template_error = serve_template(
@@ -512,8 +505,8 @@ class Newsletter(object):
 
         return newsletter_rendered
 
-    def send(self):
-        self.newsletter = self._generate_newsletter()
+    async def send(self, client, run_database, run_files, run_legacy, notify_action, notification_id):
+        self.newsletter = await run_files(self.generate_newsletter)
 
         if self.template_error:
             logger.error("Tautulli Newsletters :: %s newsletter failed to render template. Newsletter not sent." % self.NAME)
@@ -523,12 +516,12 @@ class Newsletter(object):
             logger.info("Tautulli Newsletters :: %s newsletter has no data. Newsletter not sent." % self.NAME)
             return False
 
-        self._save()
+        await run_files(self._save)
 
         if self.config['save_only']:
             return True
 
-        return self._send()
+        return await self._send(client, run_database, run_legacy, notify_action, notification_id)
 
     def _save(self):
         try:
@@ -543,40 +536,33 @@ class Newsletter(object):
             logger.error("Tautulli Newsletters :: Failed to save %s newsletter to '%s': %s"
                          % (self.NAME, self.filename_formatted, e))
 
-    def _send(self):
+    async def _send(self, client, run_database, run_legacy, notify_action, notification_id):
         if self.config['formatted']:
-            newsletter_stripped = ''.join(l.strip() for l in self.newsletter.splitlines())
-
+            body = ''.join(line.strip() for line in self.newsletter.splitlines())
             plaintext = 'HTML email support is required to view the newsletter.\n'
             if plexpy.CONFIG.NEWSLETTER_SELF_HOSTED and plexpy.CONFIG.HTTP_BASE_URL:
                 plaintext += self._DEFAULT_BODY.format(**self.parameters)
 
-            email_reply_msg_id = self.email_reply_msg_id if self.config['threaded'] else None
-
-            if self.email_config['notifier_id']:
-                return send_notification(
-                    notifier_id=self.email_config['notifier_id'],
-                    subject=self.subject_formatted,
-                    body=newsletter_stripped,
-                    plaintext=plaintext,
-                    msg_id=self.email_msg_id,
-                    reply_msg_id=email_reply_msg_id
-                )
-
-            else:
+            delivery = {
+                'plaintext': plaintext,
+                'msg_id': self.email_msg_id,
+                'reply_msg_id': self.email_reply_msg_id if self.config['threaded'] else None,
+            }
+            notifier_id = self.email_config['notifier_id']
+            if not notifier_id:
                 email = EMAIL(config=self.email_config)
-                return email.notify(
-                    subject=self.subject_formatted,
-                    body=newsletter_stripped,
-                    plaintext=plaintext,
-                    msg_id=self.email_msg_id,
-                    reply_msg_id=email_reply_msg_id
-                )
-        elif self.config['notifier_id']:
-            return send_notification(
-                    notifier_id=self.config['notifier_id'],
-                    subject=self.subject_formatted,
-                    body=self.body_formatted
+                return await run_legacy(email.notify, subject=self.subject_formatted, body=body, **delivery)
+        else:
+            body = self.body_formatted
+            delivery = {}
+            notifier_id = self.config['notifier_id']
+
+        if notifier_id:
+            notifier = await run_database(get_notifier_config, notifier_id=notifier_id, load_config_options=False)
+            if notifier:
+                return await send_notification(
+                    client, run_database, run_legacy, self.subject_formatted, body, notify_action,
+                    notification_id, notifier, **delivery
                 )
 
     def build_params(self):
@@ -682,8 +668,7 @@ class Newsletter(object):
             filepath = os.path.join(newsletter_folder, self.filename_formatted)
 
         # In case the user has deleted it manually
-        if not os.path.exists(newsletter_folder):
-            os.makedirs(newsletter_folder)
+        os.makedirs(newsletter_folder, exist_ok=True)
 
         return filepath
 
@@ -719,17 +704,17 @@ class RecentlyAdded(Newsletter):
     _DEFAULT_MESSAGE = ''
     _TEMPLATE = 'recently_added.html'
 
-    def _get_recently_added(self, media_type=None):
+    async def _get_recently_added(self, media_type, pms_connect, client, run_database, run_files):
         from plexpy.notification_handler import format_group_index
-
-        pms_connect = pmsconnect.PmsConnect()
 
         recently_added = []
         done = False
         start = 0
 
         while not done:
-            recent_items = pms_connect.get_recently_added_details(start=str(start), count='10', media_type=media_type)
+            recent_items = await pms_connect.get_recently_added_details_async(
+                client, start=str(start), count='10', media_type=media_type
+            )
             filtered_items = [i for i in recent_items['recently_added']
                               if self.start_time < helpers.cast_to_int(i['added_at'])]
             if len(filtered_items) < 10:
@@ -769,8 +754,12 @@ class RecentlyAdded(Newsletter):
                 if show_rating_key in show_rating_keys:
                     continue
 
-                show_metadata = pms_connect.get_metadata_details(show_rating_key, media_info=False)
-                children = pms_connect.get_item_children(show_rating_key, media_type=media_type, get_grandchildren=True)
+                show_metadata = await pms_connect.get_metadata_details_async(
+                    client, run_files, run_database, rating_key=show_rating_key, media_info=False
+                )
+                children = await pms_connect.get_item_children_async(
+                    client, run_files, run_database, show_rating_key, media_type=media_type, get_grandchildren=True
+                )
                 filtered_children = [i for i in children['children_list']
                                      if self.start_time < helpers.cast_to_int(i['added_at']) < self.end_time]
                 filtered_children.sort(key=lambda x: helpers.cast_to_int(x['parent_media_index']))
@@ -819,8 +808,12 @@ class RecentlyAdded(Newsletter):
                 if artist_rating_key in artist_rating_keys:
                     continue
 
-                artist_metadata = pms_connect.get_metadata_details(artist_rating_key, media_info=False)
-                children = pms_connect.get_item_children(artist_rating_key, media_type=media_type)
+                artist_metadata = await pms_connect.get_metadata_details_async(
+                    client, run_files, run_database, rating_key=artist_rating_key, media_info=False
+                )
+                children = await pms_connect.get_item_children_async(
+                    client, run_files, run_database, artist_rating_key, media_type=media_type
+                )
                 filtered_children = [i for i in children['children_list']
                                      if self.start_time < helpers.cast_to_int(i['added_at']) < self.end_time]
                 filtered_children.sort(key=lambda x: x['added_at'])
@@ -830,7 +823,9 @@ class RecentlyAdded(Newsletter):
 
                 albums = []
                 for a in filtered_children:
-                    album_metadata = pms_connect.get_metadata_details(a['rating_key'], media_info=False)
+                    album_metadata = await pms_connect.get_metadata_details_async(
+                        client, run_files, run_database, rating_key=a['rating_key'], media_info=False
+                    )
                     album_metadata['track_count'] = helpers.cast_to_int(album_metadata['children_count'])
                     albums.append(album_metadata)
 
@@ -844,24 +839,29 @@ class RecentlyAdded(Newsletter):
 
         return recently_added
 
-    def retrieve_data(self):
-        from plexpy.notification_handler import get_img_info, set_hash_image_info
+    async def retrieve_data(self, plex_client, integration_client, run_database, run_files, run_legacy):
+        from plexpy.notification_handler import get_img_info_async, set_hash_image_info
 
         if not self.config['incl_libraries']:
             logger.warn("Tautulli Newsletters :: Failed to retrieve %s newsletter data: no libraries selected." % self.NAME)
 
         media_types = set()
-        for s in self._get_sections():
+        self.newsletter_libraries = []
+        for s in await run_database(self._get_sections):
             if str(s['section_id']) in self.config['incl_libraries']:
+                self.newsletter_libraries.append(s['section_name'])
                 if s['section_type'] == 'movie' and s['agent'] in ('com.plexapp.agents.none', 'tv.plex.agents.none'):
                     media_types.add('other_video')
                 else:
                     media_types.add(s['section_type'])
 
         recently_added = defaultdict(list)
-        for media_type in media_types:
-            if media_type not in recently_added:
-                recently_added[media_type] = self._get_recently_added(media_type)
+        if media_types:
+            pms_connect = await run_database(pmsconnect.PmsConnect)
+            for media_type in media_types:
+                recently_added[media_type] = await self._get_recently_added(
+                    media_type, pms_connect, plex_client, run_database, run_files
+                )
 
         movies = recently_added.get('movie', [])
         shows = recently_added.get('show', [])
@@ -878,11 +878,11 @@ class RecentlyAdded(Newsletter):
                     height = 225
                     fallback = 'poster'
 
-                item['thumb_hash'] = set_hash_image_info(
+                item['thumb_hash'] = await run_database(set_hash_image_info,
                     img=item['thumb'], width=150, height=height, fallback=fallback)
 
                 if item['art']:
-                    item['art_hash'] = set_hash_image_info(
+                    item['art_hash'] = await run_database(set_hash_image_info,
                         img=item['art'], width=500, height=280,
                         opacity=25, background='282828', blur=3, fallback='art')
                 else:
@@ -902,13 +902,15 @@ class RecentlyAdded(Newsletter):
                     height = 225
                     fallback = 'poster'
 
-                img_info = get_img_info(
+                img_info = await get_img_info_async(
+                    plex_client, integration_client, run_database, run_legacy,
                     img=item['thumb'], rating_key=item['rating_key'], title=item['title'],
                     width=150, height=height, fallback=fallback)
 
                 item['thumb_url'] = img_info.get('img_url') or common.ONLINE_POSTER_THUMB
 
-                img_info = get_img_info(
+                img_info = await get_img_info_async(
+                    plex_client, integration_client, run_database, run_legacy,
                     img=item['art'], rating_key=item['rating_key'], title=item['title'],
                     width=500, height=280, opacity=25, background='282828', blur=3, fallback='art')
 
@@ -969,12 +971,7 @@ class RecentlyAdded(Newsletter):
     def build_params(self):
         parameters = self._build_params()
 
-        newsletter_libraries = []
-        for s in self._get_sections():
-            if str(s['section_id']) in self.config['incl_libraries']:
-                newsletter_libraries.append(s['section_name'])
-
-        parameters['newsletter_libraries'] = ', '.join(sorted(newsletter_libraries))
+        parameters['newsletter_libraries'] = ', '.join(sorted(self.newsletter_libraries))
         parameters['pms_identifier'] = plexpy.CONFIG.PMS_IDENTIFIER
         parameters['pms_web_url'] = plexpy.CONFIG.PMS_WEB_URL
 

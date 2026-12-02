@@ -1,5 +1,6 @@
 import json
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -137,6 +138,7 @@ def test_web_import_after_an_api_import_imports_its_own_file(no_import, app_conf
 def test_web_import_leaves_the_start_to_restart_import_config(no_import, tmp_path):
     assert webserve.WebInterface().import_config(config_path=config_file(tmp_path, "Web"))["result"] == "success"
 
+    config_module.wait_for_import(timeout=0)
     assert config_module.IMPORT_THREAD.ident is None
 
 
@@ -152,3 +154,65 @@ def test_api_import_leaves_a_running_import_alone(no_import, tmp_path, monkeypat
         running.join(5)
 
     assert config_module.IMPORT_THREAD is running
+
+
+
+@pytest.mark.parametrize("route", ["api", "web"])
+def test_process_update_does_not_proceed_while_config_import_owns_its_write(
+        no_import, app_config, tmp_path, monkeypatch, route):
+    write = app_config.write
+    main_thread = threading.current_thread()
+    entered, release = threading.Event(), threading.Event()
+    process_writes = []
+
+    def gated_write():
+        if threading.current_thread() is main_thread:
+            process_writes.append("config")
+        else:
+            entered.set()
+            assert release.wait(5), "import writer did not resume"
+        return write()
+
+    def process_exit(code):
+        raise SystemExit(code)
+
+    wait = config_module.wait_for_import
+    monkeypatch.setattr(config_module, "wait_for_import", lambda: wait(timeout=0.02))
+    monkeypatch.setattr(app_config, "write", gated_write)
+    monkeypatch.setattr(plexpy, "stop_web_server", lambda: None)
+    monkeypatch.setattr(plexpy, "_BACKGROUND_JOBS", None)
+    monkeypatch.setattr(plexpy, "SCHED", None)
+    monkeypatch.setattr(plexpy.activity_handler, "ACTIVITY_SCHED", SimpleNamespace(running=False))
+    monkeypatch.setattr(plexpy.newsletter_handler, "NEWSLETTER_SCHED", None)
+    monkeypatch.setattr(plexpy, "CREATEPID", False)
+    monkeypatch.setattr(plexpy.logger, "shutdown", lambda: None)
+    monkeypatch.setattr(plexpy.os, "_exit", process_exit)
+    monkeypatch.setattr(plexpy.versioncheck, "update", lambda: process_writes.append("update"))
+
+    source = config_file(tmp_path, "Imported")
+    try:
+        if route == "api":
+            result = run_api(API2(), apikey=app_config.API_KEY, cmd="import_config", config_path=source)
+            assert json.loads(result)["response"]["result"] == "success"
+        else:
+            web = webserve.WebInterface()
+            monkeypatch.setattr(web, "do_state_change", lambda *args: "state changed")
+            assert web.import_config(config_path=source)["result"] == "success"
+            assert not entered.is_set()
+            assert web.restart_import_config() == "state changed"
+        assert entered.wait(2)
+        if route == "web":
+            assert web.restart_import_config() == "state changed"
+        assert plexpy.SIGNAL is None
+
+        with pytest.raises(SystemExit) as error:
+            plexpy.shutdown(update=True)
+
+        assert error.value.code == 1
+        assert process_writes == []
+    finally:
+        release.set()
+        wait(timeout=5)
+
+    assert config_module.Config(app_config._config_file).PMS_NAME == "Imported"
+    assert plexpy.SIGNAL == "restart"

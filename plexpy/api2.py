@@ -25,8 +25,10 @@ import time
 import traceback
 from hmac import compare_digest
 
-from plexpy import webstate
+from starlette.requests import ClientDisconnect
 import xmltodict
+
+from plexpy import webstate
 
 import plexpy
 from plexpy import common
@@ -42,6 +44,7 @@ from plexpy import newsletter_handler
 from plexpy import newsletters
 from plexpy import plextv
 from plexpy import users
+from plexpy.executor import WorkerBusy
 
 
 class API2(object):
@@ -368,21 +371,21 @@ class API2(object):
         self._api_msg = 'Updating Tautulli'
         self._api_result_type = 'success'
 
-    def refresh_libraries_list(self, **kwargs):
+    async def refresh_libraries_list(self, **kwargs):
         """ Refresh the Tautulli libraries list."""
-        data = libraries.refresh_libraries()
+        data = await libraries.wait_for_refresh()
         self._api_result_type = 'success' if data else 'error'
 
         return data
 
-    def refresh_users_list(self, **kwargs):
+    async def refresh_users_list(self, **kwargs):
         """ Refresh the Tautulli users list."""
-        data = users.refresh_users()
+        data = await users.wait_for_refresh()
         self._api_result_type = 'success' if data else 'error'
 
         return data
 
-    def register_device(self, device_id='', device_name='', platform=None, version=None,
+    async def register_device(self, device_id='', device_name='', platform=None, version=None,
                         friendly_name='', push_token=None, min_version='', **kwargs):
         """ Registers the Tautulli Remote App.
 
@@ -440,19 +443,17 @@ class API2(object):
             self._api_result_type = 'error'
             return
 
-        result = mobile_app.add_mobile_device(device_id=device_id,
-                                              device_name=device_name,
-                                              device_token=self._api_apikey,
-                                              platform=platform,
-                                              version=version,
-                                              friendly_name=friendly_name,
-                                              push_token=push_token)
+        result = await webstate.request.database_work.run(
+            mobile_app.add_mobile_device, device_id=device_id, device_name=device_name, device_token=self._api_apikey,
+            platform=platform, version=version, friendly_name=friendly_name, push_token=push_token,
+        )
 
         if result:
             self._api_msg = 'Device registration successful.'
             self._api_result_type = 'success'
 
             mobile_app.set_temp_device_token(self._api_apikey, success=True)
+            mobile_app.submit_validation(device_id, push_token)
 
             plex_server = plextv.get_server_resources(return_info=True)
             tautulli = plexpy.get_tautulli_info()
@@ -469,7 +470,7 @@ class API2(object):
 
         return
 
-    def notify(self, notifier_id='', subject='', body='', **kwargs):
+    async def notify(self, notifier_id='', subject='', body='', **kwargs):
         """ Send a notification using Tautulli.
 
             ```
@@ -492,7 +493,9 @@ class API2(object):
             self._api_result_type = 'error'
             return
 
-        notifier = notifiers.get_notifier_config(notifier_id=notifier_id)
+        state = webstate.request
+        run_database = state.database_work.run
+        notifier = await run_database(notifiers.get_notifier_config, notifier_id=notifier_id, load_config_options=False)
 
         if not notifier:
             self._api_msg = 'Notification failed: invalid notifier_id provided %s.' % notifier_id
@@ -503,11 +506,10 @@ class API2(object):
         kwargs.pop('notify_action', None)
 
         logger.api_debug('Tautulli APIv2 :: Sending notification.')
-        success = notification_handler.notify(notifier_id=notifier_id,
-                                              notify_action='api',
-                                              subject=subject,
-                                              body=body,
-                                              **kwargs)
+        success = await notification_handler.notify(
+            state.integration_client, run_database, webstate.run_external,
+            notifier_id=notifier_id, notify_action='api', subject=subject, body=body, **kwargs
+        )
 
         if isinstance(success, int):
             self._api_msg = 'Notification sent.'
@@ -518,7 +520,7 @@ class API2(object):
             self._api_result_type = 'error'
             return
 
-    def notify_newsletter(self, newsletter_id='', subject='', body='', message='', **kwargs):
+    async def notify_newsletter(self, newsletter_id='', subject='', body='', message='', **kwargs):
         """ Send a newsletter using Tautulli.
 
             ```
@@ -540,7 +542,11 @@ class API2(object):
             self._api_result_type = 'error'
             return
 
-        newsletter = newsletters.get_newsletter_config(newsletter_id=newsletter_id)
+        state = webstate.request
+        run_database = state.database_work.run
+        newsletter = await run_database(
+            newsletters.get_newsletter_config, newsletter_id=newsletter_id, load_config_options=False
+        )
 
         if not newsletter:
             self._api_msg = 'Newsletter failed: invalid newsletter_id provided %s.' % newsletter_id
@@ -550,12 +556,11 @@ class API2(object):
         kwargs.pop('notify_action', None)
 
         logger.api_debug('Tautulli APIv2 :: Sending newsletter.')
-        success = newsletter_handler.notify(newsletter_id=newsletter_id,
-                                            notify_action='api',
-                                            subject=subject,
-                                            body=body,
-                                            message=message,
-                                            **kwargs)
+        success = await newsletter_handler.notify(
+            state.interactive_plex_client, state.integration_client, run_database,
+            webstate.run_blocking, webstate.run_external, newsletter_id=newsletter_id,
+            notify_action='api', subject=subject, body=body, message=message, **kwargs
+        )
 
         if isinstance(success, int):
             self._api_msg = 'Newsletter sent.'
@@ -720,7 +725,10 @@ General optional parameters:
         result = None
         logger.api_debug('Tautulli APIv2 :: API called with kwargs: %s' % kwargs)
 
-        await webstate.run_blocking(self._api_validate, **kwargs)
+        if helpers.bool_true(kwargs.get('app')):
+            await webstate.request.database_work.run(self._api_validate, **kwargs)
+        else:
+            await webstate.run_blocking(self._api_validate, **kwargs)
 
         if self._api_cmd and self._api_authenticated:
             call = getattr(self, self._api_cmd)
@@ -735,6 +743,8 @@ General optional parameters:
             try:
 
                 result = await webstate.invoke(call, **self._api_kwargs)
+            except (ClientDisconnect, WorkerBusy):
+                raise
             except Exception as e:
                 logger.api_exception('Tautulli APIv2 :: Failed to run %s with %s: %s' % (self._api_cmd, self._api_kwargs, e))
                 self._api_response_code = 500
@@ -744,6 +754,10 @@ General optional parameters:
                     raise
                 self._api_msg = 'Check the logs for errors'
 
+        return await webstate.run_blocking(self._api_finish, result)
+
+    def _api_finish(self, result):
+        """Normalize a handler's result and render it in the requested format."""
         ret = None
         # The api decorated function can return different result types.
         # convert it to a list/dict before we change it to the users

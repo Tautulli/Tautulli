@@ -1,61 +1,72 @@
-"""Newsletters run on their own queue and worker thread.
+"""Scheduled newsletters have a separate, finite queue."""
 
-A newsletter render can make dozens of PMS calls and image uploads. On
-the notification queue it held up every playback notification behind it.
-"""
-
-import queue
+import asyncio
+from threading import Event
 
 import plexpy
 from plexpy import newsletter_handler
+from plexpy.background import BackgroundJobs
+from plexpy.notification_handler import NotificationQueue
 
 
-def test_newsletter_skips_the_notification_queue(monkeypatch):
-    notify_queue = queue.Queue()
-    newsletter_queue = queue.Queue()
-    monkeypatch.setattr(plexpy, "NOTIFY_QUEUE", notify_queue)
-    monkeypatch.setattr(newsletter_handler, "NEWSLETTER_QUEUE", newsletter_queue)
+def test_full_newsletter_queue_keeps_admitted_items_and_leaves_notifications_alone(monkeypatch):
+    notify_queue = NotificationQueue(maxsize=1)
+    newsletter_queue = NotificationQueue(maxsize=1)
+    monkeypatch.setattr(plexpy, 'NOTIFY_QUEUE', notify_queue)
+    monkeypatch.setattr(newsletter_handler, 'NEWSLETTER_QUEUE', newsletter_queue)
 
-    newsletter_handler.add_newsletter_each(newsletter_id=7, notify_action="on_cron")
+    assert newsletter_handler.add_newsletter_each(newsletter_id=7, notify_action='on_cron')
+    assert newsletter_handler.add_newsletter_each(newsletter_id=8, notify_action='test') is False
 
     assert notify_queue.empty()
-    assert newsletter_queue.get_nowait() == {
-        "newsletter": True, "newsletter_id": 7, "notify_action": "on_cron"}
+    assert newsletter_queue.get_nowait() == {'newsletter_id': 7, 'notify_action': 'on_cron'}
+    assert newsletter_queue.empty()
 
 
 def test_newsletter_worker_survives_a_failed_send(monkeypatch):
-    newsletter_queue = queue.Queue()
-    monkeypatch.setattr(newsletter_handler, "NEWSLETTER_QUEUE", newsletter_queue)
+    newsletter_queue = NotificationQueue(maxsize=2)
+    monkeypatch.setattr(newsletter_handler, 'NEWSLETTER_QUEUE', newsletter_queue)
     sent = []
+    done = Event()
 
-    def fake_notify(**kwargs):
-        sent.append(kwargs["newsletter_id"])
+    async def notify(*args, newsletter_id=None, **kwargs):
+        sent.append(newsletter_id)
         if len(sent) == 1:
-            raise RuntimeError("render failed")
+            raise RuntimeError('render failed')
+        done.set()
 
-    monkeypatch.setattr(newsletter_handler, "notify", fake_notify)
+    monkeypatch.setattr(newsletter_handler, 'notify', notify)
+    jobs = BackgroundJobs()
+    try:
+        newsletter_handler.start_jobs(jobs)
+        assert newsletter_handler.add_newsletter_each(newsletter_id=1, notify_action='on_cron')
+        assert newsletter_handler.add_newsletter_each(newsletter_id=2, notify_action='on_cron')
+        assert done.wait(timeout=3)
+        assert sent == [1, 2]
+    finally:
+        jobs.close()
 
-    newsletter_queue.put({"newsletter_id": 1, "notify_action": "on_cron"})
-    newsletter_queue.put({"newsletter_id": 2, "notify_action": "on_cron"})
-    newsletter_queue.put(None)
-    newsletter_handler.process_queue()
 
-    assert sent == [1, 2]
+def test_newsletter_worker_cancels_inflight_delivery_on_shutdown(monkeypatch):
+    newsletter_queue = NotificationQueue(maxsize=1)
+    monkeypatch.setattr(newsletter_handler, 'NEWSLETTER_QUEUE', newsletter_queue)
+    started = Event()
+    cancelled = Event()
 
+    async def notify(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
 
-def test_start_thread_runs_the_worker_as_a_daemon(monkeypatch):
-    started = []
+    monkeypatch.setattr(newsletter_handler, 'notify', notify)
+    jobs = BackgroundJobs()
+    try:
+        newsletter_handler.start_jobs(jobs)
+        assert newsletter_handler.add_newsletter_each(newsletter_id=7, notify_action='on_cron')
+        assert started.wait(timeout=3)
+    finally:
+        jobs.close()
 
-    class FakeThread:
-        def __init__(self, target=None, **kwargs):
-            self.target = target
-            self.daemon = False
-
-        def start(self):
-            started.append((self.target, self.daemon))
-
-    monkeypatch.setattr(newsletter_handler.threading, "Thread", FakeThread)
-
-    newsletter_handler.start_thread()
-
-    assert started == [(newsletter_handler.process_queue, True)]
+    assert cancelled.is_set()

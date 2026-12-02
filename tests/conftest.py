@@ -81,8 +81,9 @@ def app_db(tmp_path, app_config, monkeypatch):
 @pytest.fixture(autouse=True)
 def web_request():
     from plexpy import webstate
+    from plexpy.artwork import ArtworkRequests
     from plexpy.webapp import _Session, _Sessions
 
-    state = webstate.RequestState(session=_Session(_Sessions("tautulli_session"), None))
+    state = webstate.RequestState(artwork=ArtworkRequests(), session=_Session(_Sessions("tautulli_session"), None))
     with webstate.request_context(state):
         yield

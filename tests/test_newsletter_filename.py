@@ -17,7 +17,7 @@ def newsletter_dir(app_db, app_config, tmp_path):
 
 def build(filename):
     agent = newsletters.Newsletter(config={'filename': filename})
-    agent.retrieve_data_and_build_text()
+    agent.build_text_and_filename()
     return agent
 
 

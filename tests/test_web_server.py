@@ -1,13 +1,17 @@
+import asyncio
 import http.client
 import socket
 import ssl
 import sys
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from apscheduler.triggers.date import DateTrigger
 
 import plexpy
-from plexpy import webstart
+from plexpy import activity_handler, newsletter_handler, webstart
+from plexpy.background import LegacyScheduler
 
 
 @pytest.fixture(autouse=True)
@@ -89,6 +93,101 @@ def test_start_surfaces_a_bind_failure(web_server, monkeypatch):
 
     assert error.value.code == 1
     assert alerts and str(web_server) in alerts[0]
+
+
+def test_web_shutdown_deadline_can_be_retried_after_worker_releases(web_server, monkeypatch):
+    entered = Event()
+    release = Event()
+    finished = Event()
+    start_listener = webstart.uvicorn.Server.startup
+
+    def hold():
+        entered.set()
+        release.wait(5)
+        finished.set()
+
+    async def startup_with_pending_io(server, sockets=None):
+        await start_listener(server, sockets)
+        asyncio.get_running_loop().run_in_executor(None, hold)
+
+    monkeypatch.setattr(webstart.uvicorn.Server, 'startup', startup_with_pending_io)
+    webstart.start()
+    try:
+        assert entered.wait(2), 'Web I/O did not reach the worker'
+        assert _get(web_server) == (200, b'ready')
+        with pytest.raises(TimeoutError, match='Web server did not finish'):
+            webstart.stop(timeout=0.01)
+        assert not finished.is_set()
+    finally:
+        release.set()
+        webstart.stop()
+    assert finished.is_set()
+
+
+@pytest.mark.parametrize('stalled_owner', ['web', 'background'])
+def test_failed_graceful_shutdown_exits_without_replacing_installation(app_config, monkeypatch, stalled_owner):
+    calls = []
+
+    def worker_timeout():
+        raise TimeoutError('worker is still running')
+
+    def process_exit(code):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(plexpy.os, '_exit', process_exit)
+    monkeypatch.setattr(plexpy, '_BACKGROUND_JOBS', SimpleNamespace(close=worker_timeout))
+    monkeypatch.setattr(plexpy, 'SCHED', None)
+    monkeypatch.setattr(webstart, 'stop', worker_timeout if stalled_owner == 'web' else lambda: None)
+    monkeypatch.setattr(app_config, 'write', lambda: calls.append('config'))
+    monkeypatch.setattr(plexpy.versioncheck, 'update', lambda: calls.append('update'))
+
+    with pytest.raises(SystemExit) as error:
+        plexpy.shutdown(restart=True, update=True)
+
+    assert error.value.code == 1
+    assert calls == []
+
+
+@pytest.mark.parametrize(('owner', 'setting'), [
+    (activity_handler, 'ACTIVITY_SCHED'), (newsletter_handler, 'NEWSLETTER_SCHED'),
+])
+def test_running_scheduled_callback_blocks_install_replacement(app_config, monkeypatch, owner, setting):
+    calls = []
+    running, release, finished = Event(), Event(), Event()
+
+    def callback():
+        running.set()
+        try:
+            assert release.wait(5), 'the scheduled callback never resumed'
+        finally:
+            finished.set()
+
+    def process_exit(code):
+        raise SystemExit(code)
+
+    scheduler = LegacyScheduler()
+    close = scheduler.close
+    monkeypatch.setattr(scheduler, 'close', lambda: close(timeout=0.02))
+    monkeypatch.setattr(owner, setting, scheduler)
+    monkeypatch.setattr(plexpy, '_BACKGROUND_JOBS', None)
+    monkeypatch.setattr(plexpy, 'SCHED', None)
+    monkeypatch.setattr(plexpy.os, '_exit', process_exit)
+    monkeypatch.setattr(webstart, 'stop', lambda: None)
+    monkeypatch.setattr(app_config, 'write', lambda: calls.append('config'))
+    monkeypatch.setattr(plexpy.versioncheck, 'update', lambda: calls.append('update'))
+    scheduler.add_job(callback, trigger=DateTrigger())
+    scheduler.start()
+    try:
+        assert running.wait(2)
+        with pytest.raises(SystemExit) as error:
+            plexpy.shutdown(restart=True, update=True)
+        assert error.value.code == 1
+        assert not finished.is_set()
+        assert calls == []
+    finally:
+        release.set()
+        close(timeout=2)
+    assert finished.is_set()
 
 
 @pytest.mark.skipif(not ssl.HAS_TLSv1_3, reason="TLS 1.3 is unavailable")

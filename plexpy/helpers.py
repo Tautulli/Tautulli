@@ -25,6 +25,7 @@ from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from functools import reduce, wraps
 import hashlib
+from inspect import iscoroutinefunction, unwrap
 from itertools import groupby, islice, zip_longest
 from ipaddress import ip_address, ip_network, IPv4Address
 import ipwhois
@@ -718,9 +719,17 @@ def sanitize_out(*dargs, **dkwargs):
     """ Helper decorator that sanitized the output
     """
     def rd(function):
+        if iscoroutinefunction(unwrap(function)):
+            @wraps(function)
+            async def async_wrapper(*args, **kwargs):
+                return sanitize(await function(*args, **kwargs))
+
+            return async_wrapper
+
         @wraps(function)
         def wrapper(*args, **kwargs):
             return sanitize(function(*args, **kwargs))
+
         return wrapper
     return rd
 
@@ -835,13 +844,13 @@ def get_img_service(include_self=False):
         return ''
 
 
-def upload_to_imgur(img_data, img_title='', rating_key='', fallback=''):
-    """ Uploads an image to Imgur """
-    img_url = delete_hash = ''
+_IMGUR_IMAGE_URL = 'https://api.imgur.com/3/image'
 
+
+def _imgur_upload_payload(img_data, img_title, rating_key):
     if not plexpy.CONFIG.IMGUR_CLIENT_ID:
         logger.error("Tautulli Helpers :: Cannot upload image to Imgur. No Imgur client id specified in the settings.")
-        return img_url, delete_hash
+        return None
 
     headers = {'Authorization': 'Client-ID %s' % plexpy.CONFIG.IMGUR_CLIENT_ID}
     data = {'image': base64str(img_data),
@@ -849,8 +858,37 @@ def upload_to_imgur(img_data, img_title='', rating_key='', fallback=''):
             'name': str(rating_key) + '.png',
             'type': 'png'}
 
-    response, err_msg, req_msg = request.request_response2('https://api.imgur.com/3/image', 'POST',
-                                                           headers=headers, data=data)
+    return headers, data
+
+
+def upload_to_imgur(img_data, img_title='', rating_key='', fallback=''):
+    payload = _imgur_upload_payload(img_data, img_title, rating_key)
+    if payload is None:
+        return '', ''
+
+    headers, data = payload
+    response, err_msg, req_msg = request.request_response2(_IMGUR_IMAGE_URL, 'POST', headers=headers, data=data)
+    return _imgur_upload_result(response, err_msg, req_msg, img_title, fallback)
+
+
+async def upload_to_imgur_async(client, img_data, img_title='', rating_key='', fallback=''):
+    payload = await request.decode_response(_imgur_upload_payload, img_data, img_title, rating_key,
+                                            body_size=len(img_data or b''))
+    if payload is None:
+        return '', ''
+
+    headers, data = payload
+    body = await request.decode_response(urlencode, data, body_size=len(data['image']))
+    headers['Content-Type'] = 'application/x-www-form-urlencoded'
+    response, err_msg, req_msg = await request.request_response2_async(
+        client, _IMGUR_IMAGE_URL, 'POST', headers=headers, data=body
+    )
+    return await request.decode_response(_imgur_upload_result, response, err_msg, req_msg, img_title, fallback,
+                                         http_response=response)
+
+
+def _imgur_upload_result(response, err_msg, req_msg, img_title, fallback):
+    img_url = delete_hash = ''
 
     if response and not err_msg:
         logger.info("Tautulli Helpers :: Image '{}' ({}) uploaded to Imgur.".format(img_title, fallback))
@@ -909,6 +947,7 @@ def upload_to_cloudinary(img_data, img_title='', rating_key='', fallback=''):
         response = upload((img_title, img_data),
                           public_id='{}_{}'.format(fallback, rating_key),
                           tags=['tautulli', fallback, str(rating_key)],
+                          timeout=request.DEFAULT_TIMEOUT[1],
                           context={'title': img_title, 'rating_key': str(rating_key), 'fallback': fallback})
         logger.info("Tautulli Helpers :: Image '{}' ({}) uploaded to Cloudinary.".format(img_title, fallback))
         img_url = response.get('url', '')

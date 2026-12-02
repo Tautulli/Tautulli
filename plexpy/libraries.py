@@ -15,8 +15,10 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import json
 import os
+from tempfile import NamedTemporaryFile
 
 import plexpy
 from plexpy import common
@@ -39,69 +41,134 @@ def archived_library_cond(column='session_history.section_id', cond_prefix='AND'
     return "%s %s NOT IN (SELECT section_id FROM library_sections WHERE is_archived = 1) " % (cond_prefix, column)
 
 
-def refresh_libraries():
+def _library_refresh_server():
     logger.info("Tautulli Libraries :: Requesting libraries list refresh...")
-
     server_id = plexpy.CONFIG.PMS_IDENTIFIER
     if not server_id:
         logger.error("Tautulli Libraries :: No PMS identifier, cannot refresh libraries. Verify server in settings.")
+    return server_id
+
+
+def refresh_libraries():
+    server_id = _library_refresh_server()
+    if not server_id:
         return
 
-    library_sections = pmsconnect.PmsConnect().get_library_details()
-
-    if library_sections:
-        monitor_db = database.MonitorDatabase()
-
-        library_keys = []
-        new_keys = []
-
-        # Keep track of section_id to update is_active status
-        section_ids = [common.LIVE_TV_SECTION_ID]  # Live TV library always considered active
-
-        for section in library_sections:
-            section_ids.append(helpers.cast_to_int(section['section_id']))
-
-            section_keys = {'server_id': server_id,
-                            'section_id': section['section_id']}
-            section_values = {'server_id': server_id,
-                              'section_id': section['section_id'],
-                              'section_name': section['section_name'],
-                              'section_type': section['section_type'],
-                              'agent': section['agent'],
-                              'thumb': section['thumb'],
-                              'art': section['art'],
-                              'count': section['count'],
-                              'parent_count': section.get('parent_count', None),
-                              'child_count': section.get('child_count', None),
-                              'is_active': section['is_active']
-                              }
-
-            result = monitor_db.upsert('library_sections', key_dict=section_keys, value_dict=section_values)
-
-            library_keys.append(section['section_id'])
-
-            if result == 'insert':
-                new_keys.append(section['section_id'])
-
-        add_live_tv_library(refresh=True)
-
-        query = "UPDATE library_sections SET is_active = 0 WHERE server_id != ? OR " \
-                "section_id NOT IN ({})".format(", ".join(["?"] * len(section_ids)))
-        monitor_db.action(query=query, args=[plexpy.CONFIG.PMS_IDENTIFIER] + section_ids)
-
-        _LIBRARY_TYPES_CACHE['types'] = None
-
-        # Only rewrite the config file when new libraries were found
-        if new_keys:
-            plexpy.CONFIG.__setattr__('HOME_LIBRARY_CARDS', plexpy.CONFIG.HOME_LIBRARY_CARDS + new_keys)
-            plexpy.CONFIG.write()
-
-        logger.info("Tautulli Libraries :: Libraries list refreshed. %s libraries returned, %s new.",
-                    len(library_keys), len(new_keys))
-        return True
-    else:
+    sections = pmsconnect.PmsConnect().get_library_details()
+    if not sections:
         logger.error("Tautulli Libraries :: Unable to refresh libraries list.")
         return False
+
+    new_keys = _save_library_sections(server_id, sections)
+    _finish_library_refresh(sections, new_keys)
+    return True
+
+
+def _library_target():
+    settings = plexpy.CONFIG
+    return (settings.PMS_IDENTIFIER, settings.PMS_URL, settings.PMS_IP, settings.PMS_PORT,
+            settings.PMS_TOKEN, settings.VERIFY_SSL_CERT, settings.PMS_TIMEOUT)
+
+
+async def _refresh_libraries(jobs, target):
+    server_id = _library_refresh_server()
+    if not server_id or target != _library_target():
+        return
+
+    pms = await jobs.run_database(pmsconnect.PmsConnect)
+    sections = await pms.get_library_details_async(jobs.plex_client)
+    if not sections:
+        logger.error("Tautulli Libraries :: Unable to refresh libraries list.")
+        return False
+
+    def save():
+        # A scan of the old server must not retire sections on the new one.
+        if target == _library_target():
+            return _save_library_sections(server_id, sections)
+
+    new_keys = await jobs.run_database(save)
+    if new_keys is None:
+        return False
+    if new_keys:
+        return await asyncio.to_thread(_finish_library_refresh, sections, new_keys, target=target)
+    _finish_library_refresh(sections, new_keys)
+    return True
+
+
+def submit_refresh():
+    jobs = plexpy._BACKGROUND_JOBS
+    if jobs is not None:
+        target = _library_target()
+        try:
+            return jobs.submit(_refresh_libraries(jobs, target), key=(_refresh_libraries, target))
+        except BlockingIOError:
+            logger.warning("Tautulli Libraries :: Background worker could not accept a library refresh.")
+
+
+async def wait_for_refresh():
+    refresh = submit_refresh()
+    if refresh is not None:
+        try:
+            return await refresh.wait()
+        except BlockingIOError:
+            return False
+    return False
+
+
+def _save_library_sections(server_id, library_sections):
+    monitor_db = database.MonitorDatabase()
+
+    new_keys = []
+
+    # Keep track of section_id to update is_active status
+    section_ids = [common.LIVE_TV_SECTION_ID]  # Live TV library always considered active
+
+    for section in library_sections:
+        section_ids.append(helpers.cast_to_int(section['section_id']))
+
+        section_keys = {'server_id': server_id,
+                        'section_id': section['section_id']}
+        section_values = {'server_id': server_id,
+                          'section_id': section['section_id'],
+                          'section_name': section['section_name'],
+                          'section_type': section['section_type'],
+                          'agent': section['agent'],
+                          'thumb': section['thumb'],
+                          'art': section['art'],
+                          'count': section['count'],
+                          'parent_count': section.get('parent_count', None),
+                          'child_count': section.get('child_count', None),
+                          'is_active': section['is_active']
+                          }
+
+        result = monitor_db.upsert('library_sections', key_dict=section_keys, value_dict=section_values)
+
+        if result == 'insert':
+            new_keys.append(section['section_id'])
+
+    add_live_tv_library(refresh=True)
+
+    query = "UPDATE library_sections SET is_active = 0 WHERE server_id != ? OR " \
+            "section_id NOT IN ({})".format(", ".join(["?"] * len(section_ids)))
+    monitor_db.action(query=query, args=[server_id] + section_ids)
+
+    _LIBRARY_TYPES_CACHE['types'] = None
+
+    return new_keys
+
+
+def _finish_library_refresh(sections, new_keys, *, target=None):
+    # Only rewrite the config file when new libraries were found.
+    if new_keys:
+        # Configuration may have changed while the scan was on SQLite workers.
+        if target is not None and target != _library_target():
+            return False
+        plexpy.CONFIG.__setattr__('HOME_LIBRARY_CARDS', plexpy.CONFIG.HOME_LIBRARY_CARDS + new_keys)
+        plexpy.CONFIG.write()
+
+    logger.info("Tautulli Libraries :: Libraries list refreshed. %s libraries returned, %s new.",
+                len(sections), len(new_keys))
+    return True
 
 
 def add_live_tv_library(refresh=False):
@@ -480,8 +547,8 @@ class Libraries(object):
 
         return dict
 
-    def get_datatables_media_info(self, section_id=None, section_type=None, rating_key=None, refresh=False, kwargs=None,
-                                  include_archived=False):
+    async def get_datatables_media_info(self, client, filesystem, database_work, /, section_id=None, section_type=None,
+                                        rating_key=None, refresh=False, kwargs=None, include_archived=False):
         default_return = {'recordsFiltered': 0,
                           'recordsTotal': 0,
                           'draw': 0,
@@ -490,7 +557,7 @@ class Libraries(object):
                           'total_file_size': 0,
                           'last_refreshed': None}
 
-        if not session.allow_session_library(section_id):
+        if not await database_work(session.allow_session_library, section_id):
             return default_return
 
         if section_id and not str(section_id).isdigit():
@@ -504,7 +571,7 @@ class Libraries(object):
             return default_return
 
         # Get the library details
-        library_details = self.get_details(section_id=section_id)
+        library_details = await self.get_details_async(database_work, section_id)
         if section_id and not library_details['section_id']:
             logger.warn("Tautulli Libraries :: Library section_id %r not found." % section_id)
             return default_return
@@ -512,7 +579,32 @@ class Libraries(object):
         if not section_type:
             section_type = library_details['section_type']
 
-        # Get play counts from the database
+        watched_list = await database_work(self._media_info_play_counts, section_id, section_type, include_archived)
+        if watched_list is None:
+            return default_return
+
+        cache_time, rows, library_count = await filesystem(self._load_media_info_cache, section_id, rating_key)
+        if refresh or not rows:
+            pms_connect = await database_work(pmsconnect.PmsConnect)
+            library_children = await pms_connect.get_library_children_details_async(
+                client, filesystem, database_work, rating_key=rating_key, section_id=section_id,
+                section_type=section_type, get_media_info=True
+            )
+            if not library_children:
+                logger.error("Tautulli Libraries :: Unable to get a list of library items.")
+                return default_return
+
+            library_count = library_children['library_count']
+            rows = await filesystem(self._media_info_rows, library_children['children_list'], library_details)
+            if not rows:
+                return default_return
+
+            await filesystem(self._save_media_info_cache, section_id, rating_key, rows)
+
+        return await filesystem(self._media_info_table, rows, watched_list, library_count, cache_time, rating_key, kwargs)
+
+    @staticmethod
+    def _media_info_play_counts(section_id, section_type, include_archived):
         monitor_db = database.MonitorDatabase()
 
         if plexpy.CONFIG.GROUP_HISTORY_TABLES:
@@ -536,76 +628,47 @@ class Libraries(object):
             result = monitor_db.select(query, args=[section_id])
         except Exception as e:
             logger.exception("Tautulli Libraries :: Unable to execute database query for get_datatables_media_info2: %s." % e)
-            return default_return
+            return
 
         watched_list = {}
         for item in result:
             watched_list[str(item[group_by])] = {'last_played': item['last_played'],
                                                  'play_count': item['play_count']}
 
-        # Import media info cache from json file
-        cache_time, rows, library_count = self._load_media_info_cache(section_id=section_id, rating_key=rating_key)
+        return watched_list
 
-        # If no cache was imported, get all library children items
-        cached_items = {d['rating_key']: d['file_size'] for d in rows} if not refresh else {}
+    @staticmethod
+    def _media_info_rows(children_list, library_details):
+        new_rows = []
+        for item in children_list:
+            row = {'section_id': library_details['section_id'],
+                   'section_type': library_details['section_type'],
+                   'added_at': item['added_at'],
+                   'media_type': item['media_type'],
+                   'rating_key': item['rating_key'],
+                   'parent_rating_key': item['parent_rating_key'],
+                   'grandparent_rating_key': item['grandparent_rating_key'],
+                   'title': item['title'],
+                   'sort_title': item['sort_title'] or item['title'],
+                   'year': item['year'],
+                   'media_index': item['media_index'],
+                   'parent_media_index': item['parent_media_index'],
+                   'thumb': item['thumb'],
+                   'container': item.get('container', ''),
+                   'bitrate': item.get('bitrate', ''),
+                   'video_codec': item.get('video_codec', ''),
+                   'video_resolution': item.get('video_resolution', ''),
+                   'video_framerate': item.get('video_framerate', ''),
+                   'audio_codec': item.get('audio_codec', ''),
+                   'audio_channels': item.get('audio_channels', ''),
+                   'file_size': item.get('file_size', '')
+                   }
+            new_rows.append(row)
 
-        if refresh or not rows:
-            pms_connect = pmsconnect.PmsConnect()
+        return new_rows
 
-            if rating_key:
-                library_children = pms_connect.get_library_children_details(rating_key=rating_key,
-                                                                            section_id=section_id,
-                                                                            section_type=section_type,
-                                                                            get_media_info=True)
-            elif section_id:
-                library_children = pms_connect.get_library_children_details(section_id=section_id,
-                                                                            section_type=section_type,
-                                                                            get_media_info=True)
-            if library_children:
-                library_count = library_children['library_count']
-                children_list = library_children['children_list']
-            else:
-                logger.error("Tautulli Libraries :: Unable to get a list of library items.")
-                return default_return
-
-            new_rows = []
-            for item in children_list:
-                ## TODO: Check list of media info items, currently only grabs first item
-
-                cached_file_size = cached_items.get(item['rating_key'], None)
-                file_size = cached_file_size if cached_file_size else item.get('file_size', '')
-
-                row = {'section_id': library_details['section_id'],
-                       'section_type': library_details['section_type'],
-                       'added_at': item['added_at'],
-                       'media_type': item['media_type'],
-                       'rating_key': item['rating_key'],
-                       'parent_rating_key': item['parent_rating_key'],
-                       'grandparent_rating_key': item['grandparent_rating_key'],
-                       'title': item['title'],
-                       'sort_title': item['sort_title'] or item['title'],
-                       'year': item['year'],
-                       'media_index': item['media_index'],
-                       'parent_media_index': item['parent_media_index'],
-                       'thumb': item['thumb'],
-                       'container': item.get('container', ''),
-                       'bitrate': item.get('bitrate', ''),
-                       'video_codec': item.get('video_codec', ''),
-                       'video_resolution': item.get('video_resolution', ''),
-                       'video_framerate': item.get('video_framerate', ''),
-                       'audio_codec': item.get('audio_codec', ''),
-                       'audio_channels': item.get('audio_channels', ''),
-                       'file_size': file_size
-                       }
-                new_rows.append(row)
-
-            rows = new_rows
-            if not rows:
-                return default_return
-
-            # Cache the media info to a json file
-            self._save_media_info_cache(section_id=section_id, rating_key=rating_key, rows=rows)
-
+    @staticmethod
+    def _media_info_table(rows, watched_list, library_count, cache_time, rating_key, kwargs):
         # Update the last_played and play_count
         for item in rows:
             watched_item = watched_list.get(item['rating_key'], None)
@@ -733,67 +796,59 @@ class Libraries(object):
 
         return True
     
+    @staticmethod
+    def _media_info_cache_path(section_id, rating_key):
+        if rating_key:
+            filename = f'media_info_{section_id}-{rating_key}.json'
+        elif section_id:
+            filename = f'media_info_{section_id}.json'
+        else:
+            return
+        return os.path.join(plexpy.CONFIG.CACHE_DIR, filename)
+
     def _load_media_info_cache(self, section_id=None, rating_key=None):
-        cache_time = None
-        rows = []
-        library_count = 0
+        path = self._media_info_cache_path(section_id, rating_key)
+        if not path:
+            return None, [], 0
 
-        # Import media info cache from json file
-        if rating_key:
-            try:
-                inFilePath = os.path.join(plexpy.CONFIG.CACHE_DIR,'media_info_%s-%s.json' % (section_id, rating_key))
-                with open(inFilePath, 'r') as inFile:
-                    data = json.load(inFile)
-                    if isinstance(data, dict):
-                        cache_time = data['last_refreshed']
-                        rows = data['rows']
-                    else:
-                        rows = data
-                    library_count = len(rows)
-                logger.debug("Tautulli Libraries :: Loaded media info from cache for rating_key %s (%s items)." % (rating_key, library_count))
-            except IOError as e:
-                logger.debug("Tautulli Libraries :: No media info cache for rating_key %s." % rating_key)
+        try:
+            with open(path, 'r', encoding='utf-8') as cache:
+                data = json.load(cache)
+        except (OSError, ValueError) as e:
+            logger.debug("Tautulli Libraries :: Unable to read media info cache %s: %s.", path, e)
+            return None, [], 0
 
-        elif section_id:
-            try:
-                inFilePath = os.path.join(plexpy.CONFIG.CACHE_DIR,'media_info_%s.json' % section_id)
-                with open(inFilePath, 'r') as inFile:
-                    data = json.load(inFile)
-                    if isinstance(data, dict):
-                        cache_time = data['last_refreshed']
-                        rows = data['rows']
-                    else:
-                        rows = data
-                    library_count = len(rows)
-                logger.debug("Tautulli Libraries :: Loaded media info from cache for section_id %s (%s items)." % (section_id, library_count))
-            except IOError as e:
-                logger.debug("Tautulli Libraries :: No media info cache for section_id %s." % section_id)
+        if isinstance(data, dict):
+            cache_time, rows = data['last_refreshed'], data['rows']
+        else:
+            cache_time, rows = None, data
 
-        return cache_time, rows, library_count
-    
+        logger.debug("Tautulli Libraries :: Loaded media info from cache %s (%s items).", path, len(rows))
+        return cache_time, rows, len(rows)
+
     def _save_media_info_cache(self, section_id=None, rating_key=None, rows=None):
-        cache_time = helpers.timestamp()
+        path = self._media_info_cache_path(section_id, rating_key)
+        if not path:
+            return
 
-        if rows is None:
-            rows = []
-        
-        if rating_key:
-            try:
-                outFilePath = os.path.join(plexpy.CONFIG.CACHE_DIR,'media_info_%s-%s.json' % (section_id, rating_key))
-                with open(outFilePath, 'w') as outFile:
-                    json.dump({'last_refreshed': cache_time, 'rows': rows}, outFile)
-                logger.debug("Tautulli Libraries :: Saved media info cache for rating_key %s." % rating_key)
-            except IOError as e:
-                logger.warn("Tautulli Libraries :: Unable to create cache file for rating_key %s: %s." % (rating_key, e))
+        temp = None
+        try:
+            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=os.path.dirname(path),
+                                    prefix='.media-info-', delete=False) as cache:
+                temp = cache.name
+                json.dump({'last_refreshed': helpers.timestamp(), 'rows': rows if rows is not None else []}, cache)
 
-        elif section_id:
-            try:
-                outFilePath = os.path.join(plexpy.CONFIG.CACHE_DIR,'media_info_%s.json' % section_id)
-                with open(outFilePath, 'w') as outFile:
-                    json.dump({'last_refreshed': cache_time, 'rows': rows}, outFile)
-                logger.debug("Tautulli Libraries :: Saved media info cache for section_id %s." % section_id)
-            except IOError as e:
-                logger.warn("Tautulli Libraries :: Unable to create cache file for section_id %s: %s." % (section_id, e))
+            # Readers can keep using the previous cache until the new JSON is complete.
+            os.replace(temp, path)
+            temp = None
+        except OSError as e:
+            logger.warn("Tautulli Libraries :: Unable to write media info cache %s: %s.", path, e)
+        finally:
+            if temp:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    logger.debug("Tautulli Libraries :: Unable to remove temporary media info cache %s.", temp)
 
     def set_config(self, section_id=None, custom_thumb=None, custom_art=None, keep_history=None, is_archived=None):
         if str(section_id).isdigit():
@@ -816,9 +871,9 @@ class Libraries(object):
             except Exception as e:
                 logger.exception("Tautulli Libraries :: Unable to execute database query for set_config: %s." % e)
 
-    def get_details(self, section_id=None, server_id=None, include_last_accessed=False,
-                    include_archived=False):
-        default_return = {'row_id': 0,
+    @staticmethod
+    def _local_library_details():
+        return {'row_id': 0,
                           'server_id': '',
                           'section_id': 0,
                           'section_name': 'Local',
@@ -835,8 +890,10 @@ class Libraries(object):
                           'last_accessed': None,
                           }
 
+    def get_details(self, section_id=None, server_id=None, include_last_accessed=False,
+                    include_archived=False):
         if not section_id:
-            return default_return
+            return self._local_library_details()
 
         if server_id is None:
             server_id = plexpy.CONFIG.PMS_IDENTIFIER
@@ -865,7 +922,20 @@ class Libraries(object):
                 logger.warn("Tautulli Libraries :: Unable to retrieve library %s from database. Returning 'Local' library."
                             % section_id)
                 # If there is no library data we must return something
-                return default_return
+                return self._local_library_details()
+
+    async def get_details_async(self, database_work, section_id):
+        if not section_id:
+            return self._local_library_details()
+
+        details = await database_work(self.get_library_details, section_id=section_id)
+        if not details:
+            logger.warn("Tautulli Libraries :: Unable to retrieve library %s from database. Requesting library list refresh.",
+                        section_id)
+            await wait_for_refresh()
+            details = await database_work(self.get_library_details, section_id=section_id)
+
+        return details or self._local_library_details()
 
     def get_library_details(self, section_id=None, server_id=None, include_last_accessed=False,
                             include_archived=False):

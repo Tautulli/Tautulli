@@ -7,6 +7,7 @@ six-row history from test_history_table: alice (user_id 1) owns rows 1,
 tests archive bob.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import pytest
 
 import plexpy
 from plexpy import datafactory, graphs, libraries, plextv, pmsconnect, users, webauth, webserve
+from tests.web_helpers import run_web
 
 from tests.test_history_table import build_draw, call_history, insert_history_row, seed_history
 
@@ -352,10 +354,10 @@ class FakeGuestPlexTV:
     def __init__(self, token=None, headers=None):
         pass
 
-    def get_plex_account_details(self):
+    async def get_plex_account_details(self, client):
         return {"user_id": "2"}
 
-    def get_server_token(self):
+    async def get_server_token(self, client):
         return "server-token"
 
 
@@ -363,14 +365,17 @@ def test_archived_guest_cannot_log_in_until_unarchived(seeded, monkeypatch):
     plexpy.CONFIG.ALLOW_GUEST_ACCESS = 1
     seeded.action("UPDATE users SET allow_guest = 1 WHERE user_id = 2")
     monkeypatch.setattr(webauth, "PlexTV", FakeGuestPlexTV)
-    monkeypatch.setattr(webauth, "refresh_users", lambda: None)
+    async def refresh_users(client, database_work):
+        pass
+
+    monkeypatch.setattr(webauth, "refresh_users_async", refresh_users)
 
     archive_bob()
-    assert webauth.plex_user_login(token="user-token") is None
+    assert run_web(webauth.plex_user_login(token="user-token")) is None
 
     # Archiving leaves allow_guest alone, so unarchiving restores the login.
     users.Users().set_config(user_id=2, is_archived=0)
-    assert webauth.plex_user_login(token="user-token")[1] == "guest"
+    assert run_web(webauth.plex_user_login(token="user-token"))[1] == "guest"
 
 
 def test_most_concurrent_skips_archived(late_bob):
@@ -433,7 +438,7 @@ def test_media_info_play_count_skips_archived(library, monkeypatch):
                         lambda self, section_id=None, rating_key=None: (0, rows, 1))
     archive_bob()
 
-    result = webserve.WebInterface().get_library_media_info(section_id=1)
+    result = run_web(webserve.WebInterface().get_library_media_info(section_id=1))
 
     # bob's row 3 and alice's row 6 both played rating_key 202.
     assert result["data"][0]["play_count"] == 1
@@ -454,21 +459,24 @@ ARCHIVED_INDICATOR = 'id="nav-archived-indicator"'
 @pytest.fixture
 def web_pages(library, monkeypatch):
     # Render the real templates. serve_template needs the repo root and a
-    # CSRF token from the CherryPy session. The info page falls back to
+    # CSRF token from the web session. The info page falls back to
     # history metadata when the Plex server has no match.
     monkeypatch.setattr(plexpy, "PROG_DIR", os.path.dirname(os.path.dirname(plexpy.__file__)))
     monkeypatch.setattr(webserve, "TEMPLATE_LOOKUP", None)
     monkeypatch.setattr(webserve, "_activity_cache", {})
     monkeypatch.setattr(webserve, "get_session_csrf_token", lambda: "")
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_metadata_details", lambda self, **kwargs: {})
+    async def no_plex_metadata(self, client, filesystem, database, **kwargs):
+        return {}
+
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_metadata_details_async", no_plex_metadata)
     library.action("UPDATE session_history_metadata SET summary = ''")
     return webserve.WebInterface()
 
 
 def show_archived_pages(web):
     # The settings menu is in base.html, so every full page has it.
-    return [web.home(), web.users(), web.history(), web.library(section_id=1),
-            web.info(rating_key=202, source="history"), web.graphs()]
+    return [web.home(), web.users(), web.history(), run_web(web.library(section_id=1)),
+            run_web(web.info(rating_key=202, source="history")), web.graphs()]
 
 
 def test_show_archived_is_in_the_settings_menu_on_every_page(web_pages):
@@ -545,9 +553,12 @@ def test_activity_card_badges_an_archived_user(web_pages, monkeypatch):
     # A session without the flag must not read as archived.
     sessions = [activity_session("1", 1, is_archived=0), activity_session("2", 2, is_archived=1),
                 activity_session("3", 3)]
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_current_activity", lambda self: {"sessions": sessions})
+    async def cached_activity():
+        return {"sessions": sessions}
 
-    cards = {key: web_pages.get_current_activity_instance(session_key=key) for key in ("1", "2", "3")}
+    monkeypatch.setattr(webserve, "get_current_activity_cached", cached_activity)
+
+    cards = {key: asyncio.run(web_pages.get_current_activity_instance(session_key=key)) for key in ("1", "2", "3")}
 
     assert {key for key, card in cards.items() if 'title="Archived user"' in card} == {"2"}
 
@@ -556,9 +567,12 @@ def test_activity_card_badges_a_deleted_user(web_pages, monkeypatch):
     # A deleted user shows the trash badge alone, even when also archived.
     sessions = [activity_session("1", 1, deleted_user=1), activity_session("2", 2, deleted_user=1, is_archived=1),
                 activity_session("3", 3, deleted_user=0), activity_session("4", 4)]
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_current_activity", lambda self: {"sessions": sessions})
+    async def cached_activity():
+        return {"sessions": sessions}
 
-    cards = {key: web_pages.get_current_activity_instance(session_key=key) for key in ("1", "2", "3", "4")}
+    monkeypatch.setattr(webserve, "get_current_activity_cached", cached_activity)
+
+    cards = {key: asyncio.run(web_pages.get_current_activity_instance(session_key=key)) for key in ("1", "2", "3", "4")}
 
     assert {key for key, card in cards.items() if 'title="Deleted user"' in card} == {"1", "2"}
     assert 'fa-trash-o' in cards["2"] and 'title="Archived user"' not in cards["2"]
@@ -845,8 +859,8 @@ def test_media_info_play_count_includes_archived_when_asked(library, monkeypatch
     web = webserve.WebInterface()
 
     # Each call writes play_count into the same stub row, so read it right away.
-    shown = web.get_library_media_info(section_id=1, include_archived="1")["data"][0]["play_count"]
-    hidden = web.get_library_media_info(section_id=1, include_archived="0")["data"][0]["play_count"]
+    shown = run_web(web.get_library_media_info(section_id=1, include_archived="1"))["data"][0]["play_count"]
+    hidden = run_web(web.get_library_media_info(section_id=1, include_archived="0"))["data"][0]["play_count"]
 
     assert (shown, hidden) == (2, 1)
 

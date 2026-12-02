@@ -4,11 +4,14 @@ A long album title made every name built from it too long, and the
 export failed with Errno 36.
 """
 
+import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from plexpy import exporter, helpers
+from tests.test_async_requests import upstream as upstream
 
 ALBUM = "The Boy Bands Have Won, and All the Copyists \u2019 " * 20
 
@@ -23,17 +26,9 @@ ARTIST = item("artist", 266473, "Chumbawamba", "Chumbawamba")
 ALBUM_ITEM = item("album", 266527, ALBUM, "Chumbawamba - " + ALBUM)
 
 
-class Response:
-    status_code = 200
-
-    def __iter__(self):
-        return iter([b"image"])
-
-
 @pytest.fixture
-def export_dir(app_config, tmp_path, monkeypatch):
+def export_dir(app_config, tmp_path):
     app_config.EXPORT_DIR = str(tmp_path)
-    monkeypatch.setattr(exporter.requests, "get", lambda *args, **kwargs: Response())
     return tmp_path
 
 
@@ -60,8 +55,21 @@ def single_album():
 
 
 @pytest.mark.parametrize("make", [library_all, library_albums, single_album])
-def test_long_title_resource_is_written(export_dir, make):
-    make().get_resource(ALBUM_ITEM, "thumb")
+def test_long_title_resource_is_written(export_dir, make, upstream):
+    async def receive(_):
+        return httpx.Response(200, content=b"image")
+
+    upstream(receive)
+
+    async def download():
+        work = exporter.ExportWork()
+        export = make()
+        try:
+            await export._download_resource(work, export.get_resource(ALBUM_ITEM, "thumb"))
+        finally:
+            await work.aclose()
+
+    asyncio.run(download())
 
     (path,) = export_dir.rglob("*.thumb.jpg")
     assert path.name.endswith(" [266527].thumb.jpg")

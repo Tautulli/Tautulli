@@ -12,10 +12,22 @@ from stat import S_ISREG
 from types import SimpleNamespace
 from urllib.parse import quote
 
-from anyio import to_thread
+from anyio import CapacityLimiter, to_thread
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as HTTPError
 from starlette.responses import FileResponse, Response
+
+from plexpy.executor import WorkAdmission, WorkerBusy
+
+
+class RequestWorkers:
+    def __init__(self, workers, pending):
+        self.limiter = CapacityLimiter(workers)
+        self.admission = WorkAdmission(workers + pending)
+
+    async def run(self, func, /, *args, **kwargs):
+        with self.admission.admit():
+            return await to_thread.run_sync(partial(func, *args, **kwargs), limiter=self.limiter)
 
 
 class HTTPRedirect(Exception):
@@ -43,8 +55,17 @@ class RequestState:
     auth_require: list | None = None
     session: object = None
     plex_client: object = None
+    interactive_plex_client: object = None
+    integration_client: object = None
+    database_work: object = None
+    artwork: object = None
+    artwork_placeholders: dict | None = None
+    file_overload_response: Response | None = None
+    started_at: float | None = None
+    wait_for_disconnect: object = None
     workers: object = None
     external_workers: object = None
+    temporary_files: object = None
     cleanup: list = field(default_factory=list)
 
 
@@ -110,21 +131,59 @@ def external_io(handler):
     return handler
 
 
+def database_read(handler):
+    """Mark a synchronous handler whose I/O consists of SQLite reads."""
+    handler.database_read = True
+    return handler
+
+
 async def run_blocking(func, *args, **kwargs):
     """Run local synchronous work with the current request context."""
-    return await to_thread.run_sync(partial(func, *args, **kwargs), limiter=request.workers)
+    workers = request.workers
+    if workers is None:
+        return await to_thread.run_sync(partial(func, *args, **kwargs))
+    return await workers.run(func, *args, **kwargs)
+
+
+async def run_external(func, /, *args, **kwargs):
+    """Run a legacy integration away from local work."""
+    workers = request.external_workers
+    if workers is None:
+        return await to_thread.run_sync(partial(func, *args, **kwargs))
+    return await workers.run(func, *args, **kwargs)
 
 
 async def invoke(handler, *args, **kwargs):
     if iscoroutinefunction(unwrap(handler)):
         return await handler(*args, **kwargs)
 
-    limiter = request.external_workers if getattr(handler, 'external_io', False) else request.workers
-    return await to_thread.run_sync(partial(handler, *args, **kwargs), limiter=limiter)
+    if getattr(handler, 'database_read', False):
+        return await request.database_work.run(handler, *args, **kwargs)
+    if getattr(handler, 'external_io', False):
+        return await run_external(handler, *args, **kwargs)
+    return await run_blocking(handler, *args, **kwargs)
 
 
 def on_response_close(func, *args, **kwargs):
-    request.cleanup.append(partial(func, *args, **kwargs))
+    cleanup = partial(func, *args, **kwargs)
+    slots = request.temporary_files
+    if slots is None:
+        request.cleanup.append(cleanup)
+        return
+
+    # This runs in the worker that created the temporary file. Keep
+    # ownership through the response and delete immediately on overload.
+    if not slots.acquire(blocking=False):
+        cleanup()
+        raise WorkerBusy('Too many temporary file downloads')
+
+    def release_file():
+        try:
+            cleanup()
+        finally:
+            slots.release()
+
+    request.cleanup.append(release_file)
 
 
 def serve_file(path, content_type=None):

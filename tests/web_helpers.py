@@ -1,13 +1,14 @@
 """Call web and API entry points without opening sockets."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
 
 import httpx
 
 import plexpy
-from plexpy import webapp
+from plexpy import database, webapp, webstate
 
 
 def make_app(app_config, monkeypatch, **options):
@@ -24,9 +25,19 @@ def make_app(app_config, monkeypatch, **options):
     return webapp.create_app(defaults | options)
 
 
+@asynccontextmanager
+async def asgi_client(app, peer="127.0.0.1"):
+    async with app.router.lifespan_context(app) as state:
+        async def dispatch(scope, receive, send):
+            await app({**scope, "state": state.copy()}, receive, send)
+
+        transport = httpx.ASGITransport(app=dispatch, client=(peer, 1234))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            yield client
+
+
 async def send(app, method, path, *, peer="127.0.0.1", **kwargs):
-    transport = httpx.ASGITransport(app=app, client=(peer, 1234))
-    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+    async with asgi_client(app, peer) as client:
         return await client.request(method, path, **kwargs)
 
 
@@ -38,5 +49,19 @@ def request(app, method, path, query=""):
     return f"{status} {HTTPStatus(status).phrase}", response.content
 
 
+def run_web(awaitable):
+    async def run():
+        previous = webstate.request.database_work
+        work = database.DatabaseWork()
+        webstate.request.database_work = work
+        try:
+            return await awaitable
+        finally:
+            webstate.request.database_work = previous
+            await work.aclose()
+
+    return asyncio.run(run())
+
+
 def run_api(api, **kwargs):
-    return asyncio.run(api._api_run(**kwargs))
+    return run_web(api._api_run(**kwargs))

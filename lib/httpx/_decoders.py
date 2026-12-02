@@ -53,55 +53,67 @@ class IdentityDecoder(ContentDecoder):
         return b""
 
 
-class DeflateDecoder(ContentDecoder):
+class _ZlibDecoder(ContentDecoder):
+    def __init__(self, wbits: int, max_bytes: int | None) -> None:
+        self.decompressor = zlib.decompressobj(wbits)
+        self._remaining = max_bytes
+
+    def _decompress(self, data: bytes) -> bytes:
+        if self._remaining is None:
+            return self.decompressor.decompress(data)
+        decoded = self.decompressor.decompress(data, self._remaining + 1)
+        self._remaining -= len(decoded)
+        if self._remaining < 0:
+            raise DecodingError("HTTP response body exceeds its byte limit")
+        return decoded
+
+    def flush(self) -> bytes:
+        try:
+            if self._remaining is not None:
+                # zlib's flush length is an initial allocation, not a limit.
+                return self._decompress(b"")
+            return self.decompressor.flush()
+        except zlib.error as exc:  # pragma: no cover
+            raise DecodingError(str(exc)) from exc
+
+
+class DeflateDecoder(_ZlibDecoder):
     """
     Handle 'deflate' decoding.
 
     See: https://stackoverflow.com/questions/1838699
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_bytes: int | None = None) -> None:
+        super().__init__(zlib.MAX_WBITS, max_bytes)
         self.first_attempt = True
-        self.decompressor = zlib.decompressobj()
 
     def decode(self, data: bytes) -> bytes:
         was_first_attempt = self.first_attempt
         self.first_attempt = False
         try:
-            return self.decompressor.decompress(data)
+            return self._decompress(data)
         except zlib.error as exc:
             if was_first_attempt:
                 self.decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
                 return self.decode(data)
             raise DecodingError(str(exc)) from exc
 
-    def flush(self) -> bytes:
-        try:
-            return self.decompressor.flush()
-        except zlib.error as exc:  # pragma: no cover
-            raise DecodingError(str(exc)) from exc
 
-
-class GZipDecoder(ContentDecoder):
+class GZipDecoder(_ZlibDecoder):
     """
     Handle 'gzip' decoding.
 
     See: https://stackoverflow.com/questions/1838699
     """
 
-    def __init__(self) -> None:
-        self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    def __init__(self, *, max_bytes: int | None = None) -> None:
+        super().__init__(zlib.MAX_WBITS | 16, max_bytes)
 
     def decode(self, data: bytes) -> bytes:
         try:
-            return self.decompressor.decompress(data)
+            return self._decompress(data)
         except zlib.error as exc:
-            raise DecodingError(str(exc)) from exc
-
-    def flush(self) -> bytes:
-        try:
-            return self.decompressor.flush()
-        except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
 
 

@@ -1,6 +1,7 @@
 """The newsletter preview uses the saved subject, body, message and IDs."""
 
-from plexpy import newsletters, webserve
+from plexpy import newsletters
+from tests.web_helpers import make_app, request
 
 
 def test_preview_uses_the_saved_text(app_db, app_config, monkeypatch):
@@ -14,6 +15,8 @@ def test_preview_uses_the_saved_text(app_db, app_config, monkeypatch):
                   "message = 'Saved message for {newsletter_id_name} {newsletter_id}' WHERE id = ?",
                   [newsletter_id])
 
-    result = webserve.WebInterface().real_newsletter(newsletter_id=str(newsletter_id), preview='true')
+    app = make_app(app_config, monkeypatch)
+    status, result = request(app, 'GET', '/real_newsletter', f'newsletter_id={newsletter_id}&preview=true')
 
-    assert result == f'Saved subject|Saved body|Saved message for weekly {newsletter_id}'
+    assert status == '200 OK'
+    assert result.decode() == f'Saved subject|Saved body|Saved message for weekly {newsletter_id}'

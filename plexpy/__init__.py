@@ -13,15 +13,17 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import ctypes
 from datetime import datetime, timezone, timedelta
+from inspect import iscoroutinefunction
 import os
-import queue
 import secrets
 import sqlite3
 import sys
 import subprocess
 import threading
+import time
 import uuid
 
 # Some cut down versions of Python may not include this module and it's not critical for us
@@ -31,13 +33,13 @@ try:
 except ImportError:
     no_browser = True
 
-from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
-from ga4mp import GtagMP
+from ga4mp.event import Event
 from hashing_passwords import make_hash
 
 from plexpy import activity_handler
 from plexpy import activity_pinger
+from plexpy.background import BackgroundJobs, LegacyScheduler
 from plexpy import common
 from plexpy import database
 from plexpy import datafactory
@@ -52,9 +54,9 @@ from plexpy import notification_handler
 from plexpy import notifiers
 from plexpy import plex
 from plexpy import plextv
+from plexpy import request
 from plexpy import users
 from plexpy import versioncheck
-from plexpy import web_socket
 from plexpy import webstart
 from plexpy import config
 
@@ -83,9 +85,10 @@ FLATPAK = False
 FROZEN = False
 
 SCHED = None
+_BACKGROUND_JOBS = None
 SCHED_LOCK = threading.Lock()
 
-NOTIFY_QUEUE = queue.Queue()
+NOTIFY_QUEUE = notification_handler.NotificationQueue()
 
 INIT_LOCK = threading.Lock()
 _INITIALIZED = False
@@ -117,12 +120,9 @@ AUTH_ENABLED = None
 
 DEV = False
 
-WEBSOCKET = None
 WS_CONNECTED = False
 PLEX_SERVER_UP = None
 PLEX_REMOTE_ACCESS_UP = None
-
-TRACKER = None
 
 WIN_SYS_TRAY_ICON = None
 MAC_SYS_TRAY_ICON = None
@@ -316,15 +316,7 @@ def initialize(config_file):
                 logger.error("Unable to write current version to file '%s': %s" %
                              (version_lock_file, e))
 
-        # Check for new versions
-        if CONFIG.CHECK_GITHUB_ON_STARTUP and CONFIG.CHECK_GITHUB:
-            try:
-                versioncheck.check_update(use_cache=True)
-            except:
-                logger.exception("Unhandled exception")
-                LATEST_VERSION = CURRENT_VERSION
-        else:
-            LATEST_VERSION = CURRENT_VERSION
+        LATEST_VERSION = CURRENT_VERSION
 
         # Get the previous release from the file
         release_file = os.path.join(DATA_DIR, "release.lock")
@@ -433,6 +425,8 @@ def initialize_scheduler():
     """
 
     with SCHED_LOCK:
+        if SCHED is None:
+            return
 
         # Check if scheduler should be started
         start_jobs = not len(SCHED.get_jobs())
@@ -442,61 +436,59 @@ def initialize_scheduler():
         pms_update_check_hours = CONFIG.PMS_UPDATE_CHECK_INTERVAL if 1 <= CONFIG.PMS_UPDATE_CHECK_INTERVAL else 24
 
         schedule_job(versioncheck.check_update, 'Check GitHub for updates',
-                     hours=github_hours, minutes=0, seconds=0, args=(True, True))
+                     hours=github_hours, minutes=0, seconds=0,
+                     args=(_BACKGROUND_JOBS.github_client, True, True))
 
         backup_hours = CONFIG.BACKUP_INTERVAL if 1 <= CONFIG.BACKUP_INTERVAL <= 24 else 6
 
-        schedule_job(database.optimize_db, 'Optimize Tautulli database',
-                     hours=24, minutes=0, seconds=0)
-        schedule_job(database.make_backup, 'Backup Tautulli database',
-                     hours=backup_hours, minutes=0, seconds=0, args=(True, True))
+        schedule_job(_BACKGROUND_JOBS.run_database, 'Optimize Tautulli database',
+                     hours=24, minutes=0, seconds=0, args=(database.optimize_db,))
+        schedule_job(_BACKGROUND_JOBS.run_database, 'Backup Tautulli database',
+                     hours=backup_hours, minutes=0, seconds=0, args=(database.make_backup, True, True))
         schedule_job(config.make_backup, 'Backup Tautulli config',
                      hours=backup_hours, minutes=0, seconds=0, args=(True, True))
 
         if WS_CONNECTED and CONFIG.PMS_IP and CONFIG.PMS_TOKEN:
-            schedule_job(plextv.get_server_resources, 'Refresh Plex server URLs',
-                         hours=12 * (not bool(CONFIG.PMS_URL_MANUAL)), minutes=0, seconds=0)
+            schedule_job(plextv.get_server_resources_async, 'Refresh Plex server URLs',
+                         hours=12 * (not bool(CONFIG.PMS_URL_MANUAL)), minutes=0, seconds=0,
+                         args=(_BACKGROUND_JOBS.plex_client,))
 
             schedule_job(activity_pinger.check_server_updates, 'Check for Plex updates',
-                         hours=pms_update_check_hours * bool(CONFIG.MONITOR_PMS_UPDATES), minutes=0, seconds=0)
+                         hours=pms_update_check_hours * bool(CONFIG.MONITOR_PMS_UPDATES), minutes=0, seconds=0,
+                         args=(_BACKGROUND_JOBS.plex_client,))
 
             # Refresh the users list and libraries list
             user_hours = CONFIG.REFRESH_USERS_INTERVAL if 1 <= CONFIG.REFRESH_USERS_INTERVAL <= 24 else 12
             library_hours = CONFIG.REFRESH_LIBRARIES_INTERVAL if 1 <= CONFIG.REFRESH_LIBRARIES_INTERVAL <= 24 else 12
 
-            schedule_job(users.refresh_users, 'Refresh users list',
-                         hours=user_hours, minutes=0, seconds=0)
-            schedule_job(libraries.refresh_libraries, 'Refresh libraries list',
+            schedule_job(users.refresh_users_async, 'Refresh users list',
+                         hours=user_hours, minutes=0, seconds=0,
+                         args=(_BACKGROUND_JOBS.plex_client, _BACKGROUND_JOBS.run_database))
+            schedule_job(libraries.wait_for_refresh, 'Refresh libraries list',
                          hours=library_hours, minutes=0, seconds=0)
 
             schedule_job(activity_pinger.connect_server, 'Check for server response',
                          hours=0, minutes=0, seconds=0)
-            schedule_job(web_socket.send_ping, 'Websocket ping',
-                         hours=0, minutes=0, seconds=10 * bool(CONFIG.WEBSOCKET_MONITOR_PING_PONG))
-
-            schedule_job(plextv.notify_token_expired, 'Check Tautulli Plex token',
-                         hours=1, minutes=0, seconds=0)
+            schedule_job(plextv.notify_token_expired_async, 'Check Tautulli Plex token',
+                         hours=1, minutes=0, seconds=0, args=(_BACKGROUND_JOBS.plex_client,))
 
         else:
             # Cancel all jobs
-            schedule_job(plextv.get_server_resources, 'Refresh Plex server URLs',
+            schedule_job(plextv.get_server_resources_async, 'Refresh Plex server URLs',
                          hours=0, minutes=0, seconds=0)
 
             schedule_job(activity_pinger.check_server_updates, 'Check for Plex updates',
                          hours=0, minutes=0, seconds=0)
 
-            schedule_job(users.refresh_users, 'Refresh users list',
+            schedule_job(users.refresh_users_async, 'Refresh users list',
                          hours=0, minutes=0, seconds=0)
-            schedule_job(libraries.refresh_libraries, 'Refresh libraries list',
+            schedule_job(libraries.wait_for_refresh, 'Refresh libraries list',
                          hours=0, minutes=0, seconds=0)
 
             # Schedule job to reconnect server
             schedule_job(activity_pinger.connect_server, 'Check for server response',
-                         hours=0, minutes=0, seconds=30, args=(False,))
-            schedule_job(web_socket.send_ping, 'Websocket ping',
-                         hours=0, minutes=0, seconds=0)
-
-            schedule_job(plextv.notify_token_expired, 'Check Tautulli Plex token',
+                         hours=0, minutes=0, seconds=30, args=(_BACKGROUND_JOBS, False))
+            schedule_job(plextv.notify_token_expired_async, 'Check Tautulli Plex token',
                          hours=0, minutes=0, seconds=0)
 
         # Start scheduler
@@ -534,36 +526,38 @@ def schedule_job(func, name, hours=0, minutes=0, seconds=0, args=None):
         SCHED.add_job(
             func, id=name, trigger=IntervalTrigger(
                 hours=hours, minutes=minutes, seconds=seconds, timezone=timezone.utc),
-            args=args, misfire_grace_time=None)
+            args=args, misfire_grace_time=None,
+            executor='default' if iscoroutinefunction(func) else 'legacy')
         logger.info("Scheduled background task: %s", name)
 
 
 def start():
-    global _STARTED
+    global _BACKGROUND_JOBS, _STARTED, SCHED
 
     if _INITIALIZED:
         logger.filter_usernames()
 
-        # Start refreshes on a separate thread
-        threading.Thread(target=startup_refresh).start()
+        _BACKGROUND_JOBS = BackgroundJobs()
+        SCHED = _BACKGROUND_JOBS.scheduler
+        if CONFIG.CHECK_GITHUB_ON_STARTUP and CONFIG.CHECK_GITHUB:
+            _BACKGROUND_JOBS.submit(_check_startup_updates(_BACKGROUND_JOBS.github_client))
 
-        global SCHED
-        SCHED = BackgroundScheduler(timezone=timezone.utc)
-        activity_handler.ACTIVITY_SCHED = BackgroundScheduler(timezone=timezone.utc)
-        newsletter_handler.NEWSLETTER_SCHED = BackgroundScheduler(timezone=timezone.utc)
+        activity_handler.ACTIVITY_SCHED = LegacyScheduler()
+        newsletter_handler.NEWSLETTER_SCHED = LegacyScheduler()
 
         # Start the scheduler for stale stream callbacks
         activity_handler.ACTIVITY_SCHED.start()
 
-        # Start background notification thread
-        notification_handler.start_threads(num_threads=CONFIG.NOTIFICATION_THREADS)
+        # Refreshes can initialize scheduling through the websocket.
+        _BACKGROUND_JOBS.submit(startup_refresh(_BACKGROUND_JOBS))
+
+        notification_handler.start_jobs(_BACKGROUND_JOBS, num_workers=CONFIG.NOTIFICATION_THREADS)
         notifiers.check_browser_enabled()
 
         # Repair any device left unvalidated by an earlier outage
-        mobile_app.revalidate_devices()
+        _BACKGROUND_JOBS.submit(mobile_app.revalidate_devices(_BACKGROUND_JOBS))
 
-        # Start background newsletter thread
-        newsletter_handler.start_thread()
+        newsletter_handler.start_jobs(_BACKGROUND_JOBS)
 
         # Schedule newsletters
         newsletter_handler.NEWSLETTER_SCHED.start()
@@ -578,29 +572,33 @@ def start():
         _STARTED = True
 
 
-def startup_refresh():
-    # Check token hasn't expired
-    if CONFIG.PMS_TOKEN:
-        plextv.notify_token_expired()
-
-    # Get the real PMS urls for SSL and remote access
-    if CONFIG.PMS_TOKEN and CONFIG.PMS_IP and CONFIG.PMS_PORT:
-        plextv.get_server_resources()
-
-    # Connect server after server resource is refreshed
-    if CONFIG.FIRST_RUN_COMPLETE:
-        activity_pinger.connect_server(log=True, startup=True)
-    else:
-        logger.info("Setup wizard not completed. Skipping Plex server connection.")
+async def _check_startup_updates(client):
+    try:
+        await versioncheck.check_update(client, use_cache=True)
+    except Exception:
+        logger.exception("Unable to check for Tautulli updates at startup")
 
 
-    # Refresh the users list on startup
-    if CONFIG.PMS_TOKEN and CONFIG.REFRESH_USERS_ON_STARTUP:
-        users.refresh_users()
+async def startup_refresh(jobs):
+    try:
+        if CONFIG.PMS_TOKEN:
+            await plextv.notify_token_expired_async(jobs.plex_client)
 
-    # Refresh the libraries list on startup
-    if CONFIG.PMS_IP and CONFIG.PMS_TOKEN and CONFIG.REFRESH_LIBRARIES_ON_STARTUP:
-        libraries.refresh_libraries()
+        if CONFIG.PMS_TOKEN and CONFIG.PMS_IP and CONFIG.PMS_PORT:
+            await plextv.get_server_resources_async(jobs.plex_client)
+
+        if CONFIG.FIRST_RUN_COMPLETE:
+            await activity_pinger.connect_server(jobs, startup=True)
+        else:
+            logger.info("Setup wizard not completed. Skipping Plex server connection.")
+
+        if CONFIG.PMS_TOKEN and CONFIG.REFRESH_USERS_ON_STARTUP:
+            await users.refresh_users_async(jobs.plex_client, jobs.run_database)
+
+        if CONFIG.PMS_IP and CONFIG.PMS_TOKEN and CONFIG.REFRESH_LIBRARIES_ON_STARTUP:
+            await libraries.wait_for_refresh()
+    except Exception:
+        logger.exception("Unable to complete the Plex startup refresh")
 
 
 def sig_handler(signum=None, frame=None):
@@ -3031,22 +3029,39 @@ def dbcheck():
         pass
 
 
+def _abort_shutdown(error):
+    # A running worker may still own application files. Have the service
+    # supervisor recover the process instead of replacing files or re-execing.
+    logger.error("Tautulli :: %s. Exiting without updating or restarting.", error)
+    os._exit(1)
+
+
+def stop_web_server():
+    try:
+        webstart.stop()
+    except TimeoutError as error:
+        _abort_shutdown(error)
+
+
 def shutdown(restart=False, update=False, checkout=False, reset=False):
-    webstart.stop()
+    global _BACKGROUND_JOBS, SCHED
 
-    # Shutdown the websocket connection
-    if WEBSOCKET:
-        web_socket.shutdown()
+    stop_web_server()
+    try:
+        config.wait_for_import()
+        if newsletter_handler.NEWSLETTER_SCHED:
+            newsletter_handler.NEWSLETTER_SCHED.close()
 
-    if SCHED.running:
-        SCHED.shutdown(wait=False)
-    if activity_handler.ACTIVITY_SCHED.running:
-        activity_handler.ACTIVITY_SCHED.shutdown(wait=False)
-
-    # Stop the notification threads
-    for i in range(CONFIG.NOTIFICATION_THREADS):
-        NOTIFY_QUEUE.put(None)
-    newsletter_handler.NEWSLETTER_QUEUE.put(None)
+        # The websocket and the startup refresh can still try to reschedule work.
+        with SCHED_LOCK:
+            jobs = _BACKGROUND_JOBS
+            SCHED = _BACKGROUND_JOBS = None
+        if jobs:
+            jobs.close()
+        if activity_handler.ACTIVITY_SCHED:
+            activity_handler.ACTIVITY_SCHED.close()
+    except TimeoutError as error:
+        _abort_shutdown(error)
 
     CONFIG.write()
 
@@ -3096,19 +3111,17 @@ def shutdown(restart=False, update=False, checkout=False, reset=False):
         else:
             logger.info("Restarting Tautulli with %s", args)
 
-        # os.execv fails with spaced names on Windows
-        # https://bugs.python.org/issue19066
-        if NOFORK:
-            pass
-        elif common.PLATFORM in ('Windows', 'Darwin'):
-            subprocess.Popen(args, cwd=os.getcwd())
-        else:
-            os.execv(exe, args)
-
     else:
         logger.info("Tautulli is shutting down...")
 
     logger.shutdown()
+
+    if restart and not NOFORK:
+        # os.execv fails with spaced names on Windows
+        if common.PLATFORM in ('Windows', 'Darwin'):
+            subprocess.Popen(args, cwd=os.getcwd())
+        else:
+            os.execv(exe, args)
 
     if WIN_SYS_TRAY_ICON:
         WIN_SYS_TRAY_ICON.shutdown()
@@ -3149,77 +3162,77 @@ def run_analytics(first_run=False):
         logger.info("System analytics disabled. No analytics events will be sent.")
         return
 
+    jobs = _BACKGROUND_JOBS
+    if not jobs:
+        return
+
     logger.info("System analytics enabled. Sending analytics events...")
-
-    global TRACKER
-    TRACKER = initialize_tracker()
-
-    # Send system analytics events
+    names = ['start']
     if first_run:
-        send_analytics(name='install')
+        names.insert(0, 'install')
     elif _UPDATE:
-        send_analytics(name='update')
-
-    send_analytics(name='start')
-
-
-def initialize_tracker():
-    tracker = GtagMP(
-        api_secret='Cl_LjAKUT26AS22YZwqaPw',
-        measurement_id='G-NH1M4BYM2P',
-        client_id=CONFIG.PMS_UUID
-    )
-    return tracker
+        names.insert(0, 'update')
+    try:
+        jobs.submit(_send_system_analytics(jobs.analytics_client, names), key=('analytics', first_run))
+    except BlockingIOError:
+        logger.warn("Unable to schedule analytics while background jobs are busy.")
 
 
-def send_analytics(name, **kwargs):
-    if not TRACKER:
+async def _send_system_analytics(client, names):
+    if not CONFIG.SYSTEM_ANALYTICS:
         return
 
-    threading.Thread(target=analytics_event, args=(name,), kwargs=kwargs).start()
-
-
-def analytics_event(name, **kwargs):
-    if not TRACKER:
-        return
-    
-    event = TRACKER.create_new_event(name=name)
-    event.set_event_param('name', common.PRODUCT)
-    event.set_event_param('version', common.RELEASE)
-    event.set_event_param('install', INSTALL_TYPE)
-    event.set_event_param('branch', CONFIG.GIT_BRANCH)
-    event.set_event_param('platform', common.PLATFORM)
-    event.set_event_param('platformArchitecture', common.PLATFORM_ARCHITECTURE)
-    event.set_event_param('platformRelease', common.PLATFORM_RELEASE)
-    event.set_event_param('platformVersion', common.PLATFORM_VERSION[:100])
-    event.set_event_param('linuxDistro', common.PLATFORM_LINUX_DISTRO)
-    event.set_event_param('pythonVersion', common.PYTHON_VERSION)
-    event.set_event_param('sqliteVersion', common.SQLITE_VERSION)
-    event.set_event_param('language', SYS_LANGUAGE)
-    event.set_event_param('encoding', SYS_ENCODING)
-    event.set_event_param('timezone', str(SYS_TIMEZONE))
-    event.set_event_param('timezoneUTCOffset', f'UTC{SYS_UTC_OFFSET}')
-
-    for key, value in kwargs.items():
-        event.set_event_param(key, value)
-
+    started = int(time.time() * 1000)
+    client_id = CONFIG.PMS_UUID
+    params = {
+        'name': common.PRODUCT,
+        'version': common.RELEASE,
+        'install': INSTALL_TYPE,
+        'branch': CONFIG.GIT_BRANCH,
+        'platform': common.PLATFORM,
+        'platformArchitecture': common.PLATFORM_ARCHITECTURE,
+        'platformRelease': common.PLATFORM_RELEASE,
+        'platformVersion': common.PLATFORM_VERSION[:100],
+        'linuxDistro': common.PLATFORM_LINUX_DISTRO,
+        'pythonVersion': common.PYTHON_VERSION,
+        'sqliteVersion': common.SQLITE_VERSION,
+        'language': SYS_LANGUAGE,
+        'encoding': SYS_ENCODING,
+        'timezone': str(SYS_TIMEZONE),
+        'timezoneUTCOffset': f'UTC{SYS_UTC_OFFSET}',
+    }
     try:
         plex_tv = plextv.PlexTV()
-        ip_address = plex_tv.get_public_ip(output_format='text')
-        geolocation = plex_tv.get_geoip_lookup(ip_address) or {}
-
-        event.set_event_param('country', geolocation.get('country', 'Unknown'))
-        event.set_event_param('countryCode', geolocation.get('code', 'Unknown'))
+        ip_address = await plex_tv.get_public_ip_async(client)
+        geolocation = await plex_tv.get_geoip_lookup_async(client, ip_address) or {}
     except Exception as e:
         logger.warn("Failed to get country location information: %s", e)
-        event.set_event_param('country', 'Unknown')
-        event.set_event_param('countryCode', 'Unknown')
+        geolocation = {}
 
-    try:
-        TRACKER.send(events=[event])
-        logger.info("Sent analytics event for name '%s'", name)
-    except Exception as e:
-        logger.warn("Failed to send analytics event for name '%s': %s", name, e)
+    params['country'] = geolocation.get('country', 'Unknown')
+    params['countryCode'] = geolocation.get('code', 'Unknown')
+    last_event = started
+    for name in names:
+        if not CONFIG.SYSTEM_ANALYTICS:
+            return
+        event = Event(name)
+        for key, value in params.items():
+            event.set_event_param(key, value)
+        now = int(time.time() * 1000)
+        event.set_event_param('session_id', started // 1000)
+        event.set_event_param('engagement_time_msec', max(0, now - last_event))
+        last_event = now
+
+        _, error, _ = await request.request_response2_async(
+            client, 'https://www.google-analytics.com/mp/collect', method='POST', verify=True,
+            params={'measurement_id': 'G-NH1M4BYM2P', 'api_secret': 'Cl_LjAKUT26AS22YZwqaPw'},
+            headers={'Content-Type': 'application/json; charset=utf-8'},
+            json={'client_id': client_id, 'events': [event]},
+        )
+        if error:
+            logger.warn("Failed to send analytics event for name '%s'", name)
+        else:
+            logger.info("Sent analytics event for name '%s'", name)
 
 
 def check_folder_writable(folder, fallback, name):

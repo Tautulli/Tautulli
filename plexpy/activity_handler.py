@@ -651,17 +651,19 @@ def del_keys(key):
         del_keys(RECENTLY_ADDED_QUEUE.pop(key))
 
 
-def schedule_callback(id, func=None, remove_job=False, args=None, **kwargs):
-    if ACTIVITY_SCHED.get_job(id):
+def schedule_callback(id, func=None, remove_job=False, args=None, *, scheduler=None, **kwargs):
+    if scheduler is None:
+        scheduler = ACTIVITY_SCHED
+    if scheduler.get_job(id):
         if remove_job:
-            ACTIVITY_SCHED.remove_job(id)
+            scheduler.remove_job(id)
         else:
-            ACTIVITY_SCHED.reschedule_job(
+            scheduler.reschedule_job(
                 id, args=args, trigger=DateTrigger(
                     run_date=datetime.now(timezone.utc) + timedelta(**kwargs),
                     timezone=timezone.utc))
     elif not remove_job:
-        ACTIVITY_SCHED.add_job(
+        scheduler.add_job(
             func, args=args, id=id, trigger=DateTrigger(
                 run_date=datetime.now(timezone.utc) + timedelta(**kwargs),
                 timezone=timezone.utc),

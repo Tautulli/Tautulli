@@ -310,6 +310,11 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 socket_options=socket_options,
             )
         elif proxy.url.scheme in ("http", "https"):
+            proxy_ssl_context = proxy.ssl_context
+            if proxy.url.scheme == "https" and proxy_ssl_context is None:
+                # Async clients can build transports off-loop. Load default
+                # proxy roots here, before the asynchronous TLS handshake.
+                proxy_ssl_context = httpcore.default_ssl_context()
             self._pool = httpcore.AsyncHTTPProxy(
                 proxy_url=httpcore.URL(
                     scheme=proxy.url.raw_scheme,
@@ -319,7 +324,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 ),
                 proxy_auth=proxy.raw_auth,
                 proxy_headers=proxy.headers.raw,
-                proxy_ssl_context=proxy.ssl_context,
+                proxy_ssl_context=proxy_ssl_context,
                 ssl_context=ssl_context,
                 max_connections=limits.max_connections,
                 max_keepalive_connections=limits.max_keepalive_connections,

@@ -44,10 +44,10 @@ def initialize_plexapi():
 
 
 class Plex(object):
-    def __init__(self, url=None, token=None):
+    def __init__(self, url=None, token=None, *, session=None):
         url = url or plexpy.CONFIG.PMS_URL
         token = token or plexpy.CONFIG.PMS_TOKEN
-        self.PlexServer = PlexObject(url, token)
+        self.PlexServer = PlexObject(url, token, session=session)
 
     def get_library(self, section_id):
         return self.PlexServer.library.sectionByID(int(section_id))

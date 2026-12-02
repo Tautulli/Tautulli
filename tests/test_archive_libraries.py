@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from tests.web_helpers import run_api
+from tests.web_helpers import run_api, run_web
 
 import plexpy
 from plexpy import database, datafactory, graphs, libraries, users, webserve
@@ -106,7 +106,7 @@ def test_edit_library_dialog_disables_the_checkboxes_of_a_deleted_library(web_pa
     ids = ("keep_history", "is_archived")
 
     def disabled():
-        dialog = web_pages.edit_library_dialog(section_id="1")
+        dialog = run_web(web_pages.edit_library_dialog(section_id="1"))
         return [("disabled" in checkbox_tag(dialog, name)) for name in ids]
 
     assert disabled() == [False, False]
@@ -463,14 +463,14 @@ def test_collection_history_keeps_the_archived_library_filter_apart(two_librarie
 
 
 def test_edit_library_dialog_has_the_archive_checkbox(web_pages):
-    dialog = web_pages.edit_library_dialog(section_id="1")
+    dialog = run_web(web_pages.edit_library_dialog(section_id="1"))
     assert 'id="is_archived"' in dialog
     assert "Archive library" in dialog
     assert "Checked" not in dialog[dialog.index('id="is_archived"'):].split(">")[0]
 
     libraries.Libraries().set_config(section_id=1, is_archived=1)
 
-    dialog = web_pages.edit_library_dialog(section_id="1")
+    dialog = run_web(web_pages.edit_library_dialog(section_id="1"))
     assert "Checked" in dialog[dialog.index('id="is_archived"'):].split(">")[0]
 
 
@@ -507,7 +507,7 @@ def test_show_archived_resets_while_no_library_is_archived(web_pages):
 def test_library_page_badges_the_deleted_archived_and_inactive_library(seeded, web_pages, flags, badges, thumb):
     seeded.action("UPDATE library_sections SET thumb = ?, %s WHERE section_id = 1" % flags, [thumb])
 
-    page = web_pages.library(section_id="1")
+    page = run_web(web_pages.library(section_id="1"))
 
     assert ("library-info-poster-face svg-icon" in page) == (thumb == "")
     assert page_badges(page, "inactive-library-tooltip") == badges

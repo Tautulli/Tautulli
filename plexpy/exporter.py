@@ -15,17 +15,21 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import csv
 import json
 import os
 import requests
 import shutil
-import threading
 import time
 
+from dataclasses import dataclass, field
 from functools import partial, reduce
 from io import open
-from multiprocessing.dummy import Pool as ThreadPool
+from tempfile import NamedTemporaryFile
+
+from anyio import to_thread
+import httpx
 
 import plexpy
 from plexpy import database
@@ -33,7 +37,66 @@ from plexpy import datatables
 from plexpy import helpers
 from plexpy import logger
 from plexpy import users
+from plexpy.async_http import AsyncHTTPClient
+from plexpy.executor import BoundedThreadPool, wait_for_completion
 from plexpy.plex import Plex
+
+
+_MAX_EXPORT_JOBS = 4
+_MAX_ACTIVE_EXPORTS = 2
+_MAX_MODEL_WORKERS = 8
+_MAX_DISK_WORKERS = 4
+# Accommodate original 4K artwork and long theme tracks, with no unbounded
+# transfers or wait for a stalled connection.
+_RESOURCE_LIMIT = 32 * 1024 * 1024
+_RESOURCE_TIMEOUT = 120
+_RESOURCE_IDLE_TIMEOUT = 30
+
+
+@dataclass
+class _ExportResource:
+    url: str = field(repr=False)
+    path: str
+    exported_path: str | None = None
+
+
+class ExportWork:
+    """Own export-only admission, legacy traversal, and disk workers."""
+
+    def __init__(self):
+        self._jobs = 0
+        self._active = asyncio.Semaphore(_MAX_ACTIVE_EXPORTS)
+        self._models = BoundedThreadPool(max_workers=_MAX_MODEL_WORKERS, thread_name_prefix='Export PlexAPI')
+        self._model_slots = asyncio.Semaphore(_MAX_MODEL_WORKERS)
+        self._files = BoundedThreadPool(max_workers=_MAX_DISK_WORKERS, thread_name_prefix='Export files')
+        self._file_slots = asyncio.Semaphore(_MAX_DISK_WORKERS)
+        self.client = AsyncHTTPClient(max_connections=4, max_pending=2 * _MAX_MODEL_WORKERS,
+                                      max_response_bytes=_RESOURCE_LIMIT, total_timeout=_RESOURCE_TIMEOUT)
+
+    async def run(self, export, jobs, started):
+        if self._jobs >= _MAX_EXPORT_JOBS:
+            return 'Metadata export queue is full.'
+        self._jobs += 1
+        try:
+            async with self._active:
+                return await export._run_export(jobs, started)
+        finally:
+            self._jobs -= 1
+
+    async def run_model(self, operation, /, *args):
+        async with self._model_slots:
+            future = asyncio.get_running_loop().run_in_executor(self._models, operation, *args)
+            return await wait_for_completion(future)
+
+    async def run_file(self, operation, /, *args):
+        async with self._file_slots:
+            future = asyncio.get_running_loop().run_in_executor(self._files, operation, *args)
+            return await wait_for_completion(future)
+
+    async def aclose(self):
+        await self.client.aclose()
+        await to_thread.run_sync(self._models.shutdown)
+        await to_thread.run_sync(self._files.shutdown)
 
 
 class Export(object):
@@ -135,7 +198,8 @@ class Export(object):
 
         self.total_items = 0
         self.exported_items = 0
-        self._exported_items_lock = threading.Lock()
+        self._resources = []
+        self._model_session = None
         self._last_progress_write = 0.0
         self._export_attrs_cache = {}
         self.success = False
@@ -1889,7 +1953,43 @@ class Export(object):
 
         return metadata_levels_map, media_info_levels_map
 
-    def export(self):
+    async def export(self, jobs):
+        if error := self._validate():
+            return error
+        if jobs is None:
+            return 'Metadata export is unavailable.'
+
+        loop = asyncio.get_running_loop()
+        started = loop.create_future()
+
+        def mark_ready():
+            if not started.done():
+                started.set_result(None)
+
+        def notify():
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(mark_ready)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+
+        try:
+            job = jobs.submit(jobs.exports.run(self, jobs, notify))
+        except BlockingIOError:
+            return 'Metadata export queue is full.'
+        # Signal both when the database row is ready and when preparation
+        # finishes early. The process job owns work after acknowledgement.
+        job.add_done_callback(lambda _: notify())
+        try:
+            await asyncio.shield(started)
+        except asyncio.CancelledError:
+            if not started.done() and self.export_id is None:
+                job.cancel()
+            raise
+        return self.export_id or await job.wait()
+
+    def _validate(self):
         msg = ''
         if not self.section_id and not self.user_id and not self.rating_key:
             msg = "Export called but no section_id, user_id, or rating_key provided."
@@ -1921,15 +2021,42 @@ class Export(object):
             logger.warn("Tautulli Exporter :: %s", msg)
             return msg
 
-        if self.user_id:
-            user_data = users.Users()
-            user_info = user_data.get_details(user_id=self.user_id)
-            user_tokens = user_data.get_tokens(user_id=self.user_id)
-            plex_token = user_tokens['server_token']
-        else:
-            plex_token = plexpy.CONFIG.PMS_TOKEN
+    async def _run_export(self, jobs, started):
+        work = jobs.exports
+        try:
+            if self.user_id:
+                user_data = users.Users()
+                user_info = await user_data.get_details_async(jobs.plex_client, jobs.run_database,
+                                                             user_id=self.user_id)
+                tokens = await jobs.run_database(user_data.get_tokens, self.user_id)
+                plex_token = tokens['server_token']
+            else:
+                user_info = None
+                plex_token = plexpy.CONFIG.PMS_TOKEN
+            if error := await work.run_model(self._prepare, plex_token, user_info):
+                return error
 
-        plex = Plex(token=plex_token)
+            await jobs.run_database(self.add_export)
+            if not self.export_id:
+                message = f"Failed to export '{self.directory}'."
+                logger.error("Tautulli Exporter :: %s", message)
+                return message
+
+            started()
+            await self._write_export(work, jobs.run_database)
+        finally:
+            try:
+                if self.export_id:
+                    await jobs.run_database(self._finish)
+            finally:
+                if self._model_session is not None:
+                    await work.run_model(self._model_session.close)
+
+    def _prepare(self, plex_token, user_info):
+        # PlexAPI models perform lazy, synchronous queries during traversal.
+        # Keep their session and calls in the export-only legacy pool.
+        self._model_session = requests.Session()
+        plex = Plex(token=plex_token, session=self._model_session)
 
         if self.rating_key:
             logger.debug(
@@ -2012,16 +2139,6 @@ class Export(object):
         self.filename = self._filename()
         self.title = self._filename(extension=False)
 
-        self.export_id = self.add_export()
-        if not self.export_id:
-            msg = f"Failed to export '{self.directory}'."
-            logger.error("Tautulli Exporter :: %s", msg)
-            return msg
-
-        threading.Thread(target=self._real_export).start()
-
-        return self.export_id
-
     def add_export(self):
         keys = {
             'timestamp': self.timestamp,
@@ -2048,7 +2165,7 @@ class Export(object):
         db = database.MonitorDatabase()
         try:
             db.upsert(table_name='exports', key_dict=keys, value_dict=values)
-            return db.last_insert_id()
+            self.export_id = db.last_insert_id()
         except Exception as e:
             logger.exception("Tautulli Exporter :: Unable to save export to database: %s", e)
             return False
@@ -2076,9 +2193,8 @@ class Export(object):
         db.upsert(table_name='exports', key_dict=keys, value_dict=values)
 
     def set_export_progress(self, flush=False):
-        # Progress is written by every pool worker; throttle to roughly
-        # once per second so a large export does not issue one write
-        # transaction per exported item
+        # Coalesce progress updates so a large export does not issue one
+        # write transaction per exported item.
         now = time.time()
         if not flush and now - self._last_progress_write < 1:
             return
@@ -2095,69 +2211,65 @@ class Export(object):
         db = database.MonitorDatabase()
         db.upsert(table_name='exports', key_dict=keys, value_dict=values)
 
-    def _real_export(self):
-        logger.info("Tautulli Exporter :: Starting export for '%s'...", self.title)
+    def _finish(self):
+        try:
+            self.set_export_progress(flush=True)
+        finally:
+            self.set_export_state()
 
+    def _items(self):
         if self.rating_key:
             items = [self.obj]
         elif self.user_id:
-            # Only playlists export allowed for users
             items = self.obj.playlists()
         else:
-            if self.export_type != 'all':
-                export_method = self.export_type + 's'
-            else:
-                export_method = self.export_type
-            method = getattr(self.obj, export_method)
-            items = method()
+            export_method = self.export_type + 's' if self.export_type != 'all' else 'all'
+            items = getattr(self.obj, export_method)()
+        return [ExportObject(self, item) for item in items]
 
-        self.total_items = len(items)
-        logger.info("Tautulli Exporter :: Exporting %d item(s).", self.total_items)
-
-        pool = ThreadPool(processes=plexpy.CONFIG.EXPORT_THREADS)
-        items = [ExportObject(self, item) for item in items]
-
+    async def _write_export(self, work, run_database):
+        logger.info("Tautulli Exporter :: Starting export for '%s'...", self.title)
         try:
-            result = pool.map(self._do_export, items)
+            items = await work.run_model(self._items)
+            self.total_items = len(items)
+            logger.info("Tautulli Exporter :: Exporting %d item(s).", self.total_items)
+            pending = iter(enumerate(items))
+            results = [None] * len(items)
 
-            if self.individual_files:
-                for item, item_result in zip(items, result):
-                    self._save_file([item_result], obj=item)
-                    self._exported_resources(item.title)
+            async def process():
+                for index, item in pending:
+                    result = await work.run_model(item._export_obj)
+                    for resource in item._resources:
+                        await item._download_resource(work, resource)
+                    results[index] = result
+                    self.exported_items += 1
+                    await run_database(self.set_export_progress)
 
-            else:
-                self._save_file(result, obj=self)
-                self._exported_resources(self.title)
-
-            self.thumb_level = self.thumb_level or 10 if self.exported_thumb else 0
-            self.art_level = self.art_level or 10 if self.exported_art else 0
-            self.logo_level = self.logo_level or 10 if self.exported_logo else 0
-            self.squareArt_level = self.squareArt_level or 10 if self.exported_squareArt else 0
-            self.theme_level = self.theme_level or 10 if self.exported_theme else 0
-
-            self.file_size += sum(item.file_size for item in items)
-
+            workers = min(plexpy.CONFIG.EXPORT_THREADS, _MAX_MODEL_WORKERS, self.total_items)
+            async with asyncio.TaskGroup() as group:
+                for _ in range(max(1, workers)):
+                    group.create_task(process())
+            await work.run_file(self._write_results, items, results)
             self.success = True
-
-            dirpath = get_export_dirpath(self.directory)
-            logger.info("Tautulli Exporter :: Successfully exported to '%s'", dirpath)
-
+            logger.info("Tautulli Exporter :: Successfully exported to '%s'", get_export_dirpath(self.directory))
         except Exception as e:
             logger.exception("Tautulli Exporter :: Failed to export '%s': %s", self.title, e)
 
-        finally:
-            pool.close()
-            pool.join()
-            self.set_export_progress(flush=True)
-            self.set_export_state()
+    def _write_results(self, items, result):
+        result = _resolve_resources(result)
+        if self.individual_files:
+            for item, item_result in zip(items, result):
+                self._save_file([item_result], obj=item)
+        else:
+            self._save_file(result, obj=self)
 
-    def _do_export(self, item):
-        result = item._export_obj()
-        # Incremented from multiple pool threads
-        with self._exported_items_lock:
-            self.exported_items += 1
-        self.set_export_progress()
-        return result
+        self._exported_resources()
+        self.thumb_level = self.thumb_level or 10 if self.exported_thumb else 0
+        self.art_level = self.art_level or 10 if self.exported_art else 0
+        self.logo_level = self.logo_level or 10 if self.exported_logo else 0
+        self.squareArt_level = self.squareArt_level or 10 if self.exported_squareArt else 0
+        self.theme_level = self.theme_level or 10 if self.exported_theme else 0
+        self.file_size += sum(item.file_size for item in items)
 
     def _save_file(self, result, obj=None):
         filename = obj.filename
@@ -2195,7 +2307,7 @@ class Export(object):
 
         self.file_size += os.path.getsize(filepath)
 
-    def _exported_resources(self, title):
+    def _exported_resources(self):
         dirpath = get_export_dirpath(self.directory)
 
         for root, dirs, files in os.walk(dirpath):
@@ -2512,10 +2624,6 @@ class Export(object):
         if not resource_url:
             return
 
-        r = requests.get(resource_url, stream=True)
-        if r.status_code != 200:
-            return
-
         if media_type in ('season', 'episode', 'album', 'track'):
             item_title = item._defaultSyncTitle()
         else:
@@ -2531,16 +2639,55 @@ class Export(object):
         filename = helpers.clean_filename(f'{helpers.truncate_title(item_title)} [{rating_key}].{resource}.{ext}')
         filepath = os.path.join(dirpath, filename)
 
-        if not os.path.exists(dirpath):
-            os.makedirs(dirpath)
+        download = _ExportResource(resource_url, filepath)
+        self._resources.append(download)
+        return download
 
-        with open(filepath, 'wb') as outfile:
-            for chunk in r:
-                outfile.write(chunk)
+    async def _download_resource(self, work, resource):
+        directory = os.path.dirname(resource.path)
+        temp = None
+        size = 0
 
-        self.file_size += os.path.getsize(filepath)
+        def open_temp():
+            nonlocal temp
+            os.makedirs(directory, exist_ok=True)
+            temp = NamedTemporaryFile(dir=directory, suffix='.tmp', delete=False)
 
-        return os.path.join(os.path.basename(dirpath), filename)
+        def write_chunk(chunk):
+            temp.write(chunk)
+            temp.flush()
+
+        def publish():
+            temp.close()
+            os.replace(temp.name, resource.path)
+
+        def cleanup():
+            try:
+                temp.close()
+            finally:
+                try:
+                    os.unlink(temp.name)
+                except FileNotFoundError:
+                    pass
+
+        try:
+            async with work.client.stream_download(resource.url, timeout=_RESOURCE_IDLE_TIMEOUT) as (status, chunks):
+                if status != 200:
+                    return
+                await work.run_file(open_temp)
+                async for chunk in chunks:
+                    await work.run_file(write_chunk, chunk)
+                    size += len(chunk)
+            await work.run_file(publish)
+        except (httpx.RequestError, httpx.InvalidURL) as exc:
+            # Plex resource URLs can contain a user token in the query string.
+            raise RuntimeError(f'Export resource download failed ({type(exc).__name__})') from None
+        finally:
+            if temp is not None:
+                await work.run_file(cleanup)
+
+        resource.exported_path = os.path.join(os.path.basename(directory), os.path.basename(resource.path))
+        self.file_size += size
 
     def get_resource_provider(self, item, resource):
         selected = self._fetch_selected_resource(item, resource)
@@ -2552,6 +2699,10 @@ class ExportObject(Export):
     def __init__(self, export, obj):
         super(ExportObject, self).__init__()
         self.__dict__.update(export.__dict__)
+        # Computed attribute maps contain methods bound to this item.
+        self._export_attrs_cache = {}
+        self._resources = []
+        self._model_session = None
 
         self.obj = obj
         self.rating_key = self.obj.ratingKey
@@ -2562,6 +2713,18 @@ class ExportObject(Export):
         result = self.export_obj(self.obj)
         self.obj = None  # Clear the object to prevent memory leak
         return result
+
+
+def _resolve_resources(value):
+    if isinstance(value, _ExportResource):
+        return value.exported_path
+    if isinstance(value, dict):
+        for key, item in value.items():
+            value[key] = _resolve_resources(item)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            value[index] = _resolve_resources(item)
+    return value
 
 
 def get_export(export_id):

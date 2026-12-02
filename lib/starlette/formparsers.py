@@ -3,12 +3,16 @@ from __future__ import annotations
 import codecs
 import sys
 from collections.abc import AsyncGenerator
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING
 from urllib.parse import unquote_plus
 
+from starlette._utils import run_shielded
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, Headers, UploadFile
 from starlette.exceptions import StarletteDeprecationWarning
 
@@ -232,6 +236,11 @@ class MultiPartParser:
     def on_end(self) -> None:
         pass
 
+    def _close_failed_uploads(self) -> None:
+        with ExitStack() as files:
+            for file in self._files_to_close_on_error:
+                files.callback(file.close)
+
     async def parse(self) -> FormData:
         # Parse the Content-Type header to get the multipart boundary.
         _, params = parse_options_header(self.headers["Content-Type"])
@@ -280,8 +289,8 @@ class MultiPartParser:
             parser.finalize()
         except BaseException as exc:
             # Close all the files if parsing or reading the request stream fails.
-            for file in self._files_to_close_on_error:
-                file.close()
+            if self._files_to_close_on_error:
+                await run_shielded(partial(run_in_threadpool, self._close_failed_uploads))
             if isinstance(exc, FormParserError):
                 raise MultiPartException("Invalid multipart data.") from exc
             raise

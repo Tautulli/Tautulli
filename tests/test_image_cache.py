@@ -14,7 +14,7 @@ import pytest
 from plexpy import pmsconnect
 from plexpy import webserve
 from plexpy.api2 import API2
-from tests.web_helpers import run_api
+from tests.web_helpers import run_api, run_web
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "data/interfaces/default"
 OLD = b"old image"
@@ -33,13 +33,13 @@ def cache(app_config, tmp_path, monkeypatch):
     return tmp_path / "images"
 
 
-async def fetch():
+async def fetch(*, clip=False):
     # refresh skips the cached file and fetches the image again
-    return await webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", refresh=True)
+    return await webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", refresh=True, clip=clip)
 
 
 def cached_file(cache):
-    asyncio.run(fetch())
+    run_web(fetch())
     (path,) = cache.iterdir()
     path.write_bytes(OLD)
     return path
@@ -57,7 +57,7 @@ def test_cached_image_stays_whole_while_the_new_one_is_written(cache, monkeypatc
 
     monkeypatch.setattr(webserve.tempfile, "NamedTemporaryFile", observing_tempfile)
 
-    assert asyncio.run(fetch()) == NEW
+    assert run_web(fetch()) == NEW
     assert seen == [OLD]
     assert path.read_bytes() == NEW
     assert list(cache.iterdir()) == [path]
@@ -77,7 +77,8 @@ def test_concurrent_fetches_write_separate_temp_files(cache, monkeypatch):
             return NEW, "image/png"
 
         monkeypatch.setattr(pmsconnect.PmsConnect, "get_image_async", get_image)
-        return await asyncio.gather(fetch(), fetch())
+        # Clip and normal transcodes are separate upstream requests but share a cache path.
+        return await asyncio.gather(fetch(), fetch(clip=True))
 
     real_temporary_file = webserve.tempfile.NamedTemporaryFile
     written = []
@@ -88,7 +89,7 @@ def test_concurrent_fetches_write_separate_temp_files(cache, monkeypatch):
         return temp
 
     monkeypatch.setattr(webserve.tempfile, "NamedTemporaryFile", observing_tempfile)
-    results = asyncio.run(fetch_concurrently())
+    results = run_web(fetch_concurrently())
 
     assert results == [NEW, NEW]
     assert len(set(written)) == 2
@@ -108,7 +109,7 @@ def test_a_failed_swap_still_returns_the_image(cache, monkeypatch, error):
 
     monkeypatch.setattr(os, "replace", locked)
 
-    assert asyncio.run(fetch()) == NEW
+    assert run_web(fetch()) == NEW
     assert path.read_bytes() == OLD
     assert list(cache.iterdir()) == [path]
 
@@ -118,7 +119,7 @@ def test_cached_image_is_served_with_its_content_type(cache, monkeypatch, img_fo
     served = []
     monkeypatch.setattr(webserve, "serve_file", lambda **kwargs: served.append(kwargs))
 
-    asyncio.run(webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", img_format=img_format))
+    run_web(webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", img_format=img_format))
 
     (kwargs,) = served
     assert kwargs["path"].endswith("." + img_format)
@@ -135,7 +136,7 @@ def test_refresh_false_serves_the_cached_image(cache, app_config, monkeypatch, r
     assert run_api(API2(), apikey=app_config.API_KEY, cmd="pms_image_proxy",
                    img="/library/metadata/1/thumb/2", refresh=refresh) == image
     cached_file(cache)
-    assert asyncio.run(webserve.WebInterface().pms_image_proxy(img="/library/metadata/1/thumb/2",
+    assert run_web(webserve.WebInterface().pms_image_proxy(img="/library/metadata/1/thumb/2",
                                                               refresh=refresh)) == image
 
 
@@ -182,7 +183,7 @@ def fetched(app_config, tmp_path, monkeypatch):
     "/library/partsx/1/indexes",
 ])
 def test_bad_image_path_is_not_fetched(fetched, img):
-    assert asyncio.run(webserve.WebInterface().real_pms_image_proxy(img=img)) is None
+    assert run_web(webserve.WebInterface().real_pms_image_proxy(img=img)) is None
     assert fetched == []
 
 
@@ -196,5 +197,5 @@ def test_bad_image_path_is_not_fetched(fetched, img):
     ("/playlists/1/composite/2", "/playlists/1/composite/2"),
 ])
 def test_good_image_path_is_fetched(fetched, img, sent):
-    assert asyncio.run(webserve.WebInterface().real_pms_image_proxy(img=img)) == NEW
+    assert run_web(webserve.WebInterface().real_pms_image_proxy(img=img)) == NEW
     assert fetched == [sent]

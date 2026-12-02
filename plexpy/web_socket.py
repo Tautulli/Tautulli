@@ -17,43 +17,46 @@
 
 # Mostly borrowed from https://github.com/trakt/Plex-Trakt-Scrobbler
 
+import asyncio
 import json
+import logging
 import ssl
-import threading
-import time
+from threading import BoundedSemaphore
+from urllib.parse import urlsplit
 
+from anyio import CapacityLimiter, to_thread
 import certifi
-import websocket
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, SecurityError, WebSocketException
+from websockets.frames import Frame
+from websockets.proxy import get_proxy
+from websockets.uri import parse_uri
 
 import plexpy
-from plexpy import activity_handler
-from plexpy import activity_pinger
-from plexpy import activity_processor
-from plexpy import database
-from plexpy import logger
-from plexpy import plextv
+from plexpy import activity_handler, activity_processor, logger, plextv
 
 
-name = 'websocket'
-opcode_data = (websocket.ABNF.OPCODE_TEXT, websocket.ABNF.OPCODE_BINARY)
-ws_shutdown = False
-pong_timer = None
-pong_count = 0
+_SOCKET_PATH = '/:/websockets/notifications'
+_PING_INTERVAL = 10
+_PING_TIMEOUT = 5
+_probe_slots = BoundedSemaphore(4)
+
+# Protocol-level debug logs include the authenticated handshake headers.
+_protocol_log = logging.getLogger(__name__ + '.protocol')
+_protocol_log.addHandler(logging.NullHandler())
+_protocol_log.propagate = False
+_protocol_log.setLevel(logging.CRITICAL + 1)
 
 
-def start_thread():
-    try:
-        # Check for any existing sessions on start up
-        activity_pinger.check_active_sessions(ws_request=True)
-    except Exception as e:
-        logger.exception("Tautulli WebSocket :: Failed to check for active sessions: %s." % e)
-        logger.warn("Tautulli WebSocket :: Attempt to fix by flushing temporary sessions...")
-        database.delete_sessions()
+def start(jobs):
+    if jobs.plex_socket is None or jobs.plex_socket.done():
+        jobs.plex_socket = asyncio.create_task(run(jobs))
 
-    # Start the websocket listener on it's own thread
-    thread = threading.Thread(target=run)
-    thread.daemon = True
-    thread.start()
+
+async def stop(jobs):
+    if jobs.plex_socket is not None:
+        jobs.plex_socket.cancel()
+        await asyncio.gather(jobs.plex_socket, return_exceptions=True)
 
 
 def on_connect():
@@ -64,15 +67,14 @@ def on_connect():
         logger.info("Tautulli WebSocket :: The Plex Media Server is back up.")
         plexpy.PLEX_SERVER_UP = True
 
-        if activity_handler.ACTIVITY_SCHED.get_job('on_intdown'):
+        jobs = plexpy._BACKGROUND_JOBS
+        if jobs is not None and jobs.scheduler.get_job('on_intdown'):
             logger.debug("Tautulli WebSocket :: Cancelling scheduled Plex server down callback.")
-            activity_handler.schedule_callback('on_intdown', remove_job=True)
+            activity_handler.schedule_callback('on_intdown', remove_job=True, scheduler=jobs.scheduler)
         else:
             on_intup()
 
     plexpy.initialize_scheduler()
-    if plexpy.CONFIG.WEBSOCKET_MONITOR_PING_PONG:
-        send_ping()
 
 
 def on_disconnect():
@@ -83,17 +85,19 @@ def on_disconnect():
         logger.info("Tautulli WebSocket :: Unable to get a response from the server, Plex server is down.")
         plexpy.PLEX_SERVER_UP = False
 
-        logger.debug("Tautulli WebSocket :: Scheduling Plex server down callback in %d seconds.",
-                     plexpy.CONFIG.NOTIFY_SERVER_CONNECTION_THRESHOLD)
-        activity_handler.schedule_callback('on_intdown', func=on_intdown,
-                                           seconds=plexpy.CONFIG.NOTIFY_SERVER_CONNECTION_THRESHOLD)
+        jobs = plexpy._BACKGROUND_JOBS
+        if jobs is not None:
+            delay = plexpy.CONFIG.NOTIFY_SERVER_CONNECTION_THRESHOLD
+            logger.debug("Tautulli WebSocket :: Scheduling Plex server down callback in %d seconds.", delay)
+            activity_handler.schedule_callback('on_intdown', func=on_intdown, args=(jobs.plex_client,),
+                                               scheduler=jobs.scheduler, seconds=delay)
 
     activity_processor.ActivityProcessor().set_temp_stopped()
     plexpy.initialize_scheduler()
 
 
-def on_intdown():
-    plextv.notify_token_expired()
+async def on_intdown(client):
+    await plextv.notify_token_expired_async(client)
     plexpy.NOTIFY_QUEUE.put({'notify_action': 'on_intdown'})
 
 
@@ -101,166 +105,186 @@ def on_intup():
     plexpy.NOTIFY_QUEUE.put({'notify_action': 'on_intup'})
 
 
-def reconnect():
-    shutdown()
-    logger.info("Tautulli WebSocket :: Reconnecting websocket...")
-    start_thread()
+class _PlexConnection(connect):
+    def process_redirect(self, error):
+        redirect = super().process_redirect(error)
+        if isinstance(redirect, str):
+            origin = parse_uri(self.uri)
+            destination = parse_uri(redirect)
+            if (origin.secure, origin.host, origin.port) != (destination.secure, destination.host, destination.port):
+                return SecurityError('Plex WebSocket redirect changed origin')
+        return redirect
 
 
-def shutdown():
-    global ws_shutdown
-    ws_shutdown = True
-    close()
+class _FrameTrackingSocket(ClientConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.last_frame = self.loop.time()
+
+    def process_event(self, event):
+        if isinstance(event, Frame):
+            self.last_frame = self.loop.time()
+        super().process_event(event)
+
+    async def receive(self, timeout):
+        # The historic socket timeout covered any frame, including ping/pong.
+        # A quiet application stream can still be serving control traffic.
+        started_at = self.loop.time()
+        while True:
+            last_activity = max(started_at, self.last_frame)
+            try:
+                async with asyncio.timeout_at(last_activity + timeout):
+                    return await self.recv(decode=False)
+            except TimeoutError:
+                if self.last_frame <= last_activity:
+                    raise
 
 
-def close():
-    logger.info("Tautulli WebSocket :: Disconnecting websocket...")
-    plexpy.WEBSOCKET.close()
-    plexpy.WS_CONNECTED = False
-
-
-def send_ping():
-    if plexpy.WS_CONNECTED:
-        # logger.debug("Tautulli WebSocket :: Sending ping.")
-        plexpy.WEBSOCKET.ping("Hi?")
-
-        global pong_timer
-        pong_timer = threading.Timer(5.0, wait_pong)
-        pong_timer.daemon = True
-        pong_timer.start()
-
-
-def wait_pong():
-    global pong_count
-    pong_count += 1
-
-    logger.warn("Tautulli WebSocket :: Failed to receive pong from websocket, ping attempt %s." % str(pong_count))
-
-    if pong_count >= plexpy.CONFIG.WEBSOCKET_CONNECTION_ATTEMPTS:
-        pong_count = 0
-        close()
-
-
-def receive_pong():
-    # logger.debug("Tautulli WebSocket :: Received pong.")
-    global pong_timer
-    global pong_count
-    if pong_timer:
-        pong_timer = pong_timer.cancel()
-        pong_count = 0
-
-
-def run():
-    from websocket import create_connection
-
-    if plexpy.CONFIG.PMS_SSL and plexpy.CONFIG.PMS_URL[:5] == 'https':
-        uri = plexpy.CONFIG.PMS_URL.replace('https://', 'wss://') + '/:/websockets/notifications'
-        secure = 'secure '
-        if plexpy.CONFIG.VERIFY_SSL_CERT:
-            # certifi covers a Python with no system CA store, like the macOS app
-            context = ssl.create_default_context()
+def _transport_options(uri, verify):
+    destination = parse_uri(uri)
+    proxy = get_proxy(destination)
+    options = {'proxy': proxy}
+    if proxy and urlsplit(proxy).scheme == 'https':
+        options['proxy_ssl'] = ssl.create_default_context()
+    if destination.secure:
+        context = ssl.create_default_context()
+        if verify:
+            # Packaged apps can have no system CA store.
             context.load_verify_locations(certifi.where())
-            sslopt = {'context': context}
         else:
-            sslopt = {'cert_reqs': ssl.CERT_NONE}
-    else:
-        uri = 'ws://%s:%s/:/websockets/notifications' % (
-            plexpy.CONFIG.PMS_IP,
-            plexpy.CONFIG.PMS_PORT
-        )
-        secure = ''
-        sslopt = None
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        options['ssl'] = context
+    return options
 
-    # Set authentication token (if one is available)
-    if plexpy.CONFIG.PMS_TOKEN:
-        header = {"X-Plex-Token": plexpy.CONFIG.PMS_TOKEN}
-    else:
-        header = None
 
-    timeout = plexpy.CONFIG.PMS_TIMEOUT
+async def _connection(uri, token, verify, timeout):
+    options = await to_thread.run_sync(_transport_options, uri, verify)
+    url = urlsplit(uri)
+    origin = ('https' if url.scheme == 'wss' else 'http') + '://' + url.netloc.rsplit('@', 1)[-1]
+    return _PlexConnection(
+        uri, origin=origin, additional_headers={'X-Plex-Token': token} if token else None,
+        ping_interval=None, compression=None, open_timeout=timeout, close_timeout=_PING_TIMEOUT,
+        max_size=1024 * 1024, max_queue=8, logger=_protocol_log,
+        create_connection=_FrameTrackingSocket, **options,
+    )
 
-    global ws_shutdown
-    ws_shutdown = False
-    reconnects = 0
 
-    # Try an open the websocket connection
-    logger.info("Tautulli WebSocket :: Opening %swebsocket." % secure)
+async def test_connection(server_url, use_ssl):
+    # Server discovery can run before the monitoring socket is configured.
+    # Reject overlapping excess probes before allocating a TCP connection.
+    if not _probe_slots.acquire(blocking=False):
+        return False
+
     try:
-        plexpy.WEBSOCKET = create_connection(uri, timeout=timeout, header=header, sslopt=sslopt)
-        logger.info("Tautulli WebSocket :: Ready")
-        plexpy.WS_CONNECTED = True
-    except (websocket.WebSocketException, IOError, Exception) as e:
-        logger.error("Tautulli WebSocket :: %s.", e)
+        uri = 'ws' + server_url[4:].rstrip('/') + _SOCKET_PATH
+        secure = 'secure ' if use_ssl else ''
+        logger.debug("Testing %swebsocket connection...", secure)
+        async with await _connection(uri, plexpy.CONFIG.PMS_TOKEN,
+                                     plexpy.CONFIG.VERIFY_SSL_CERT, plexpy.CONFIG.PMS_TIMEOUT):
+            pass
+    except Exception as error:
+        logger.error("Websocket connection test failed: %s", error)
+        return False
+    finally:
+        _probe_slots.release()
 
-    if plexpy.WS_CONNECTED:
-        on_connect()
+    logger.debug("Websocket connection test successful.")
+    return True
 
-    while plexpy.WS_CONNECTED:
+
+async def _ping(connection, failed):
+    misses = 0
+    loop = asyncio.get_running_loop()
+    while True:
+        next_ping = loop.time() + _PING_INTERVAL
+        if not plexpy.CONFIG.WEBSOCKET_MONITOR_PING_PONG:
+            misses = 0
+            await asyncio.sleep(_PING_INTERVAL)
+            continue
         try:
-            process(*receive(plexpy.WEBSOCKET))
+            pong = await connection.ping()
+            async with asyncio.timeout(_PING_TIMEOUT):
+                await asyncio.shield(pong)
+        except ConnectionClosed:
+            return
+        except TimeoutError:
+            misses += 1
+            logger.warning("Tautulli WebSocket :: Failed to receive pong from websocket, ping attempt %s.", misses)
+            if misses >= plexpy.CONFIG.WEBSOCKET_CONNECTION_ATTEMPTS:
+                failed.set()
+                await connection.close()
+                return
+        else:
+            misses = 0
 
-            # successfully received data, reset reconnects counter
-            reconnects = 0
+        await asyncio.sleep(max(0, next_ping - loop.time()))
 
-        except websocket.WebSocketConnectionClosedException:
-            if ws_shutdown:
-                break
 
-            if reconnects == 0:
-                logger.warn("Tautulli WebSocket :: Connection has closed.")
+async def run(jobs):
+    settings = plexpy.CONFIG
+    secure = settings.PMS_SSL and settings.PMS_URL.startswith('https://')
+    if secure:
+        uri = 'wss' + settings.PMS_URL[5:].rstrip('/') + _SOCKET_PATH
+    else:
+        host = settings.PMS_IP
+        if ':' in host and not host.startswith('['):
+            host = f'[{host}]'
+        uri = f'ws://{host}:{settings.PMS_PORT}{_SOCKET_PATH}'
 
-            if reconnects < plexpy.CONFIG.WEBSOCKET_CONNECTION_ATTEMPTS:
-                reconnects += 1
+    token, verify, timeout = settings.PMS_TOKEN, settings.VERIFY_SSL_CERT, settings.PMS_TIMEOUT
+    # Process each event in order. The protocol's bounded receive window
+    # supplies backpressure while the legacy activity worker is occupied.
+    events = CapacityLimiter(1)
+    reconnects = 0
+    connected = False
+    logger.info("Tautulli WebSocket :: Opening %swebsocket.", 'secure ' if secure else '')
 
-                # Sleep 5 between connection attempts
-                if reconnects > 1:
-                    time.sleep(plexpy.CONFIG.WEBSOCKET_CONNECTION_TIMEOUT)
-
-                logger.warn("Tautulli WebSocket :: Reconnection attempt %s." % str(reconnects))
-
-                try:
-                    plexpy.WEBSOCKET = create_connection(uri, timeout=timeout, header=header, sslopt=sslopt)
+    try:
+        while True:
+            if reconnects > 1:
+                await asyncio.sleep(settings.WEBSOCKET_CONNECTION_TIMEOUT)
+            if reconnects:
+                logger.warning("Tautulli WebSocket :: Reconnection attempt %s.", reconnects)
+            failed = asyncio.Event()
+            try:
+                async with await _connection(uri, token, verify, timeout) as connection:
                     logger.info("Tautulli WebSocket :: Ready")
                     plexpy.WS_CONNECTED = True
-                except (websocket.WebSocketException, IOError, Exception) as e:
-                    logger.error("Tautulli WebSocket :: %s.", e)
+                    if not connected:
+                        connected = True
+                        await to_thread.run_sync(on_connect, limiter=events)
 
-            else:
-                close()
+                    ping = asyncio.create_task(_ping(connection, failed))
+                    try:
+                        while True:
+                            try:
+                                message = await connection.receive(timeout)
+                            except TimeoutError:
+                                failed.set()
+                                raise
+                            reconnects = 0
+                            if any(marker in message for marker in _EVENT_TYPE_TOKENS):
+                                await to_thread.run_sync(process, message, limiter=events)
+                    finally:
+                        ping.cancel()
+                        await asyncio.gather(ping, return_exceptions=True)
+            except ConnectionClosed:
+                if not reconnects:
+                    logger.warning("Tautulli WebSocket :: Connection has closed.")
+            except (OSError, ValueError, WebSocketException) as error:
+                logger.error("Tautulli WebSocket :: %s.", error)
+            except Exception:
+                logger.exception("Tautulli WebSocket :: Failed to handle the Plex connection.")
                 break
 
-        except (websocket.WebSocketException, Exception) as e:
-            if ws_shutdown:
+            if failed.is_set() or not connected or reconnects >= settings.WEBSOCKET_CONNECTION_ATTEMPTS:
                 break
+            reconnects += 1
+    finally:
+        plexpy.WS_CONNECTED = False
 
-            logger.error("Tautulli WebSocket :: %s.", e,
-                         exc_info=not isinstance(e, (websocket.WebSocketException, OSError)))
-            close()
-            break
-
-    if not plexpy.WS_CONNECTED and not ws_shutdown:
-        on_disconnect()
-
-    logger.debug("Tautulli WebSocket :: Leaving thread.")
-
-
-def receive(ws):
-    frame = ws.recv_frame()
-
-    if not frame:
-        raise websocket.WebSocketException("Not a valid frame %s" % frame)
-    elif frame.opcode in opcode_data:
-        return frame.opcode, frame.data
-    elif frame.opcode == websocket.ABNF.OPCODE_CLOSE:
-        ws.send_close()
-        return frame.opcode, None
-    elif frame.opcode == websocket.ABNF.OPCODE_PING:
-        # logger.debug("Tautulli WebSocket :: Received ping, sending pong.")
-        ws.pong("Hi!")
-    elif frame.opcode == websocket.ABNF.OPCODE_PONG:
-        receive_pong()
-
-    return None, None
+    await jobs.run_database(on_disconnect)
 
 
 # The event types Tautulli processes; anything else is discarded before
@@ -268,17 +292,7 @@ def receive(ws):
 _EVENT_TYPE_TOKENS = (b'"playing"', b'"timeline"', b'"reachability"')
 
 
-def process(opcode, data):
-    if opcode not in opcode_data:
-        return False
-
-    # Plex emits many event types Tautulli ignores (progress,
-    # transcodeSession.update, ...), often several per second during
-    # transcodes. This is only a cheap prefilter: the authoritative
-    # type check on the parsed JSON still happens below.
-    if not any(token in data for token in _EVENT_TYPE_TOKENS):
-        return False
-
+def process(data):
     try:
         data = data.decode('utf-8')
         logger.websocket_debug(data)

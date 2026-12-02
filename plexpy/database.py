@@ -13,20 +13,74 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import os
 import sqlite3
 import tempfile
 import threading
 import time
 import zipfile
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from contextvars import copy_context
+from functools import partial
+
+from anyio import to_thread
 
 import plexpy
 from plexpy import helpers
 from plexpy import logger
+from plexpy.executor import WorkAdmission, wait_for_completion
 
 
 FILENAME = "tautulli.db"
+_INTERACTIVE_WORKERS = 4
+_BACKGROUND_WORKERS = 1
+_PENDING_OPERATIONS = 128
+
+
+class DatabaseWork:
+    """Run complete SQLite operations on workers reserved for database work."""
+
+    def __init__(self):
+        self._interactive = ThreadPoolExecutor(_INTERACTIVE_WORKERS, thread_name_prefix="SQLite request")
+        self._background = ThreadPoolExecutor(_BACKGROUND_WORKERS, thread_name_prefix="SQLite background")
+        self._interactive_slots = asyncio.Semaphore(_INTERACTIVE_WORKERS)
+        self._background_slots = asyncio.Semaphore(_BACKGROUND_WORKERS)
+        self._interactive_admission = WorkAdmission(_INTERACTIVE_WORKERS + _PENDING_OPERATIONS)
+        self._background_admission = WorkAdmission(_BACKGROUND_WORKERS + _PENDING_OPERATIONS)
+        self._closing = False
+
+    async def run(self, operation, /, *args, **kwargs):
+        """Run an operation, returning only materialized results."""
+        with self._interactive_admission.admit():
+            return await self._run(self._interactive, self._interactive_slots, operation, *args, **kwargs)
+
+    async def run_background(self, operation, /, *args, **kwargs):
+        """Run an operation using the background work budget."""
+        with self._background_admission.admit():
+            return await self._run(self._background, self._background_slots, operation, *args, **kwargs)
+
+    async def _run(self, executor, slots, operation, /, *args, **kwargs):
+        async with slots:
+            if self._closing:
+                raise RuntimeError("Database workers are shutting down")
+            operation = partial(copy_context().run, operation, *args, **kwargs)
+            future = asyncio.get_running_loop().run_in_executor(executor, operation)
+            # Release the slot only after the operation commits or rolls back.
+            return await wait_for_completion(future)
+
+    async def aclose(self):
+        # Reject admission before joining the workers so queued callers
+        # cannot submit new transactions during shutdown.
+        self._closing = True
+        # A saturated loop executor must not prevent releasing the separate
+        # database pools. AnyIO acquires a worker before handing off the join.
+        await wait_for_completion(asyncio.create_task(to_thread.run_sync(self._shutdown)))
+
+    def _shutdown(self):
+        self._interactive.shutdown()
+        self._background.shutdown()
 
 # Serializes database writes within the process. Reads run lock-free:
 # the default WAL journal mode supports concurrent readers alongside a
@@ -71,9 +125,8 @@ def get_connection(filename):
     connection per operation discards the page cache and re-runs the
     setup PRAGMAs for every statement. Each thread keeps one long-lived
     connection per database file instead; it is closed when the thread
-    exits. Pooled threads (CherryPy workers, schedulers) live for the
-    process lifetime, so do not route one-off temporary database files
-    through here — use sqlite3.connect directly and close it.
+    exits. Workers may outlive individual operations, so use a short-lived
+    connection for one-off temporary database files.
     """
     connections = getattr(_thread_connections, 'connections', None)
     if connections is None:
@@ -118,8 +171,8 @@ def validate_database(database=None):
         return 'Uncaught exception'
 
     try:
-        connection.execute("SELECT started from session_history")
-        connection.close()
+        with closing(connection):
+            connection.execute("SELECT started from session_history")
     except (sqlite3.OperationalError, sqlite3.DatabaseError, ValueError) as e:
         logger.error("Tautulli Database :: Invalid database specified: %s", e)
         return 'Invalid database specified'
@@ -162,9 +215,27 @@ def import_tautulli_db(database=None, method=None, backup=False):
 
 def _import_tautulli_db_rows(database, method):
     db = MonitorDatabase()
-    db.connection.execute("BEGIN IMMEDIATE")
-    db.connection.execute("ATTACH ? AS import_db", [database])
+    connection = db.connection
+    with db_lock:
+        connection.execute("ATTACH ? AS import_db", [database])
+        try:
+            with db.transaction():
+                _copy_imported_rows(db, method)
+        finally:
+            # The database worker and connection outlive this import. Detach
+            # only after transaction commit or rollback, even on failure.
+            connection.execute("DETACH import_db")
 
+    optimize_db()
+
+    bump_history_version()
+    logger.info("Tautulli Database :: Tautulli database import complete.")
+
+    logger.info("Tautulli Database :: Deleting cached database: %s", database)
+    os.remove(database)
+
+
+def _copy_imported_rows(db, method):
     try:
         version_info = db.select_single("SELECT * FROM import_db.version_info WHERE key = 'version'")
         import_db_version = version_info['value']
@@ -281,8 +352,6 @@ def _import_tautulli_db_rows(database, method):
                                                                         from_db=from_db_name,
                                                                         from_table=from_table_name))
 
-    db.connection.execute("DETACH import_db")
-
     if method == 'merge':
         for table_name, columns in sorted(table_columns.items()):
             duplicate_columns = ', '.join([c for c in columns if c not in ('id', 'reference_id')])
@@ -298,14 +367,6 @@ def _import_tautulli_db_rows(database, method):
         logger.info("Tautulli Database :: Deleting temporary database tables.")
         for table_name in session_history_tables:
             db.action("DROP TABLE {table}_copy".format(table=table_name))
-
-    optimize_db()
-
-    bump_history_version()
-    logger.info("Tautulli Database :: Tautulli database import complete.")
-
-    logger.info("Tautulli Database :: Deleting cached database: %s", database)
-    os.remove(database)
 
 
 def integrity_check():
@@ -619,11 +680,10 @@ class MonitorDatabase(object):
             _thread_connections.tx_connection = connection
             try:
                 yield self
-            except Exception:
+                connection.commit()
+            except BaseException:
                 connection.rollback()
                 raise
-            else:
-                connection.commit()
             finally:
                 _thread_connections.tx_connection = previous_tx_connection
 

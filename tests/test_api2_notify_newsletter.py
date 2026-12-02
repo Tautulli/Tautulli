@@ -18,9 +18,12 @@ def sent(app_db, app_config, monkeypatch):
     app_config.API_ENABLED = 1
     app_config.API_KEY = "a" * 32
     actions = []
-    monkeypatch.setattr(newsletters, "get_newsletter_config", lambda newsletter_id=None: {"id": 1})
-    monkeypatch.setattr(newsletter_handler, "notify",
-                        lambda newsletter_id=None, notify_action=None, **kwargs: actions.append(notify_action) or 7)
+    monkeypatch.setattr(newsletters, "get_newsletter_config", lambda newsletter_id=None, **kwargs: {"id": 1})
+    async def notify(*resources, newsletter_id=None, notify_action=None, **kwargs):
+        actions.append(notify_action)
+        return 7
+
+    monkeypatch.setattr(newsletter_handler, "notify", notify)
     return actions
 
 

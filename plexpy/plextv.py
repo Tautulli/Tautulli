@@ -15,6 +15,7 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import json
 from urllib.parse import unquote
 
@@ -26,48 +27,74 @@ from plexpy import logger
 from plexpy import users
 from plexpy import pmsconnect
 from plexpy import session
-from plexpy.plex import Plex
+from plexpy.request import decode_response
+
+
+_FRIENDS_URI = '/api/users'
+_USER_DETAILS_URI = '/users/account'
+_SERVER_LIST_URI = '/pms/servers.xml'
+_SYNC_LISTS_URI = '/servers/%s/sync_lists'
+_LOCAL_PLEX_URL = 'http://127.0.0.1:32400'
+_PING_URI = '/api/v2/ping'
+_GEOIP_URI = '/api/v2/geoip?ip_address=%s'
+
+
+def _server_info():
+    return {'pms_name': helpers.pms_name(),
+           'pms_version': plexpy.CONFIG.PMS_VERSION,
+           'pms_platform': plexpy.CONFIG.PMS_PLATFORM,
+           'pms_ip': plexpy.CONFIG.PMS_IP,
+           'pms_port': plexpy.CONFIG.PMS_PORT,
+           'pms_ssl': plexpy.CONFIG.PMS_SSL,
+           'pms_url': plexpy.CONFIG.PMS_URL,
+           'pms_url_manual': plexpy.CONFIG.PMS_URL_MANUAL,
+           'pms_identifier': plexpy.CONFIG.PMS_IDENTIFIER,
+           'pms_plexpass': plexpy.CONFIG.PMS_PLEXPASS
+           }
+
+
+def _server_resource_options(overrides, return_presence):
+    if not return_presence:
+        logger.info("Tautulli PlexTV :: Requesting resources for server...")
+
+    server = _server_info()
+    if overrides:
+        server.update(overrides)
+        for key in ('pms_ssl', 'pms_url_manual'):
+            server[key] = int(server[key])
+    return server
 
 
 def get_server_resources(return_presence=False, return_server=False, return_info=False, **kwargs):
-    if not return_presence and not return_info:
-        logger.info("Tautulli PlexTV :: Requesting resources for server...")
-
-    server = {'pms_name': helpers.pms_name(),
-              'pms_version': plexpy.CONFIG.PMS_VERSION,
-              'pms_platform': plexpy.CONFIG.PMS_PLATFORM,
-              'pms_ip': plexpy.CONFIG.PMS_IP,
-              'pms_port': plexpy.CONFIG.PMS_PORT,
-              'pms_ssl': plexpy.CONFIG.PMS_SSL,
-              'pms_url': plexpy.CONFIG.PMS_URL,
-              'pms_url_manual': plexpy.CONFIG.PMS_URL_MANUAL,
-              'pms_identifier': plexpy.CONFIG.PMS_IDENTIFIER,
-              'pms_plexpass': plexpy.CONFIG.PMS_PLEXPASS
-              }
-
     if return_info:
-        return server
+        return _server_info()
 
-    if kwargs:
-        server.update(kwargs)
-        for k in ['pms_ssl', 'pms_url_manual']:
-            server[k] = int(server[k])
-
-    if server['pms_url_manual'] and server['pms_ssl']:
-        scheme = 'https'
-    else:
-        scheme = 'http'
-
-    fallback_url = '{scheme}://{hostname}:{port}'.format(scheme=scheme,
-                                                         hostname=server['pms_ip'],
-                                                         port=server['pms_port'])
-
+    server = _server_resource_options(kwargs, return_presence)
     plex_tv = PlexTV()
-    result = plex_tv.get_server_connections(pms_identifier=server['pms_identifier'],
-                                            pms_ip=server['pms_ip'],
-                                            pms_port=server['pms_port'],
-                                            include_https=server['pms_ssl'])
+    connections = plex_tv.get_server_connections(pms_identifier=server['pms_identifier'],
+                                                  pms_ip=server['pms_ip'], pms_port=server['pms_port'],
+                                                  include_https=server['pms_ssl'])
+    plexpass = None if return_presence else plex_tv.get_plexpass_status()
+    return _apply_server_resources(server, connections, plexpass, return_presence, return_server)
 
+
+async def get_server_resources_async(client, *, return_presence=False, return_server=False, return_info=False, **kwargs):
+    if return_info:
+        return _server_info()
+
+    server = _server_resource_options(kwargs, return_presence)
+    plex_tv = PlexTV()
+    connections = await plex_tv.get_server_connections_async(client, pms_identifier=server['pms_identifier'],
+                                                              pms_ip=server['pms_ip'], pms_port=server['pms_port'],
+                                                              include_https=server['pms_ssl'])
+    plexpass = None if return_presence else await plex_tv.get_plexpass_status_async(client)
+    if return_presence or return_server:
+        return _apply_server_resources(server, connections, plexpass, return_presence, return_server)
+    await asyncio.to_thread(_apply_server_resources, server, connections, plexpass, False, False)
+
+
+def _apply_server_resources(server, result, plexpass, return_presence, return_server):
+    scheme = 'https' if server['pms_url_manual'] and server['pms_ssl'] else 'http'
     if result:
         connections = result.pop('connections', [])
         server.update(result)
@@ -79,8 +106,9 @@ def get_server_resources(return_presence=False, return_server=False, return_info
     if return_presence:
         return presence
 
-    plexpass = plex_tv.get_plexpass_status()
     server['pms_plexpass'] = int(plexpass)
+
+    fallback_url = '{}://{}:{}'.format(scheme, server['pms_ip'], server['pms_port'])
 
     # Only need to retrieve PMS_URL if using SSL
     if not server['pms_url_manual'] and server['pms_ssl']:
@@ -118,7 +146,15 @@ def get_server_resources(return_presence=False, return_server=False, return_info
 
 def notify_token_expired():
     token = plexpy.CONFIG.PMS_TOKEN
-    token_valid = PlexTV().check_token()
+    _record_token_check(token, PlexTV().check_token())
+
+
+async def notify_token_expired_async(client):
+    token = plexpy.CONFIG.PMS_TOKEN
+    _record_token_check(token, await PlexTV(token=token).check_token_async(client))
+
+
+def _record_token_check(token, token_valid):
     if token_valid is False:
         plexpy.PLEXTV_BAD_TOKEN = token
         plexpy.NOTIFY_QUEUE.put({'notify_action': 'on_tokenexpired'})
@@ -159,8 +195,8 @@ class PlexTV(object):
                                                         ssl_verify=self.ssl_verify,
                                                         headers=headers)
 
-    def get_server_token(self):
-        servers = self.get_plextv_resources(output_format='xml')
+    async def get_server_token(self, client):
+        servers = await self.get_plextv_resources_async(client, output_format='xml')
         server_token = ''
 
         try:
@@ -217,20 +253,16 @@ class PlexTV(object):
             return None
 
     def get_plextv_friends(self, output_format=''):
-        uri = '/api/users'
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='GET',
-                                                    output_format=output_format)
+        return self.request_handler.make_request(_FRIENDS_URI, output_format=output_format)
 
-        return request
+    async def get_plextv_friends_async(self, client, output_format=''):
+        return await self.request_handler.make_request_async(client, _FRIENDS_URI, output_format=output_format)
 
     def get_plextv_user_details(self, output_format=''):
-        uri = '/users/account'
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='GET',
-                                                    output_format=output_format)
+        return self.request_handler.make_request(_USER_DETAILS_URI, output_format=output_format)
 
-        return request
+    async def get_plextv_user_details_async(self, client, output_format=''):
+        return await self.request_handler.make_request_async(client, _USER_DETAILS_URI, output_format=output_format)
 
     def get_plextv_devices_list(self, output_format=''):
         uri = '/devices.xml'
@@ -241,50 +273,46 @@ class PlexTV(object):
         return request
 
     def get_plextv_server_list(self, output_format=''):
-        uri = '/pms/servers.xml'
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='GET',
-                                                    output_format=output_format)
+        return self.request_handler.make_request(_SERVER_LIST_URI, output_format=output_format)
 
-        return request
+    async def get_plextv_server_list_async(self, client, output_format=''):
+        return await self.request_handler.make_request_async(client, _SERVER_LIST_URI, output_format=output_format)
 
     def get_plextv_shared_servers(self, machine_id='', output_format=''):
-        uri = '/api/servers/%s/shared_servers' % machine_id
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='GET',
-                                                    output_format=output_format)
+        return self.request_handler.make_request(self._shared_servers_uri(machine_id), output_format=output_format)
 
-        return request
+    async def get_plextv_shared_servers_async(self, client, machine_id='', output_format=''):
+        return await self.request_handler.make_request_async(client, self._shared_servers_uri(machine_id),
+                                                             output_format=output_format)
+
+    @staticmethod
+    def _shared_servers_uri(machine_id):
+        return '/api/servers/%s/shared_servers' % machine_id
 
     def get_plextv_sync_lists(self, machine_id='', output_format=''):
-        uri = '/servers/%s/sync_lists' % machine_id
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='GET',
-                                                    output_format=output_format)
+        return self.request_handler.make_request(_SYNC_LISTS_URI % machine_id, output_format=output_format)
 
-        return request
+    async def get_plextv_sync_lists_async(self, client, machine_id='', output_format=''):
+        return await self.request_handler.make_request_async(client, _SYNC_LISTS_URI % machine_id, output_format=output_format)
 
     def get_plextv_resources(self, include_https=False, output_format=''):
-        if include_https:
-            uri = '/api/resources?includeHttps=1'
-        else:
-            uri = '/api/resources'
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='GET',
-                                                    output_format=output_format)
+        return self.request_handler.make_request(self._resources_uri(include_https), output_format=output_format)
 
-        return request
+    async def get_plextv_resources_async(self, client, include_https=False, output_format=''):
+        return await self.request_handler.make_request_async(
+            client, self._resources_uri(include_https), output_format=output_format)
+
+    @staticmethod
+    def _resources_uri(include_https):
+        return '/api/resources?includeHttps=1' if include_https else '/api/resources'
 
     def get_plextv_downloads(self, plexpass=False, output_format=''):
-        if plexpass:
-            uri = '/api/downloads/5.json?channel=plexpass'
-        else:
-            uri = '/api/downloads/5.json'
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='GET',
-                                                    output_format=output_format)
+        return self.request_handler.make_request(uri=self._plex_downloads_uri(plexpass), output_format=output_format)
 
-        return request
+    @staticmethod
+    def _plex_downloads_uri(plexpass):
+        uri = '/api/downloads/5.json'
+        return uri + '?channel=plexpass' if plexpass else uri
 
     def delete_plextv_device(self, device_id='', output_format=''):
         uri = '/devices/%s.xml' % device_id
@@ -302,24 +330,11 @@ class PlexTV(object):
 
         return request
 
-    def delete_plextv_sync(self, client_id='', sync_id=''):
-        uri = '/devices/%s/sync_items/%s' % (client_id, sync_id)
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='DELETE',
-                                                    return_response=True)
-
-        return request
-
-    def get_public_ip(self, output_format=''):
-        uri = '/:/ip'
-        request = self.request_handler.make_request(uri=uri,
-                                                    request_type='GET',
-                                                    output_format=output_format)
-
-        return request
+    async def get_public_ip_async(self, client):
+        return await self.request_handler.make_request_async(client, '/:/ip', output_format='text')
 
     def get_plextv_geoip(self, ip_address='', output_format=''):
-        uri = '/api/v2/geoip?ip_address=%s' % ip_address
+        uri = _GEOIP_URI % ip_address
         request = self.request_handler.make_request(uri=uri,
                                                     request_type='GET',
                                                     output_format=output_format)
@@ -327,8 +342,7 @@ class PlexTV(object):
         return request
 
     def ping_plextv(self, return_response=False, output_format=''):
-        uri = '/api/v2/ping'
-        request = self.request_handler.make_request(uri=uri,
+        request = self.request_handler.make_request(uri=_PING_URI,
                                                     request_type='GET',
                                                     return_response=return_response,
                                                     output_format=output_format,
@@ -340,7 +354,17 @@ class PlexTV(object):
         friends_list = self.get_plextv_friends(output_format='xml')
         shared_servers = self.get_plextv_shared_servers(machine_id=plexpy.CONFIG.PMS_IDENTIFIER,
                                                         output_format='xml')
+        return self._parse_full_users_list(own_account, friends_list, shared_servers)
 
+    async def get_full_users_list_async(self, client):
+        own_account = await self.get_plextv_user_details_async(client, output_format='xml')
+        friends_list = await self.get_plextv_friends_async(client, output_format='xml')
+        shared_servers = await self.get_plextv_shared_servers_async(client, machine_id=plexpy.CONFIG.PMS_IDENTIFIER,
+                                                                    output_format='xml')
+        return self._parse_full_users_list(own_account, friends_list, shared_servers)
+
+    @staticmethod
+    def _parse_full_users_list(own_account, friends_list, shared_servers):
         users_list = []
 
         try:
@@ -422,8 +446,8 @@ class PlexTV(object):
 
         return users_list
 
-    def get_synced_items(self, machine_id=None, client_id_filter=None, user_id_filter=None,
-                         rating_key_filter=None, sync_id_filter=None):
+    async def get_synced_items_async(self, client, database, machine_id=None, client_id_filter=None,
+                                     user_id_filter=None, rating_key_filter=None, sync_id_filter=None):
 
         if not machine_id:
             machine_id = plexpy.CONFIG.PMS_IDENTIFIER
@@ -438,7 +462,7 @@ class PlexTV(object):
         elif user_id_filter:
             user_id_filter = [str(user_id_filter)]
 
-        sync_list = self.get_plextv_sync_lists(machine_id, output_format='xml')
+        sync_list = await self.get_plextv_sync_lists_async(client, machine_id, output_format='xml')
         user_data = users.Users()
 
         synced_items = []
@@ -462,9 +486,10 @@ class PlexTV(object):
             for device in sync_device:
                 device_user_id = helpers.get_xml_attr(device, 'userID')
                 try:
-                    device_username = user_data.get_details(user_id=device_user_id)['username']
-                    device_friendly_name = user_data.get_details(user_id=device_user_id)['friendly_name']
-                except:
+                    details = await user_data.get_details_async(client, database, user_id=device_user_id)
+                    device_username = details['username']
+                    device_friendly_name = details['friendly_name']
+                except Exception:
                     device_username = ''
                     device_friendly_name = ''
                 device_name = helpers.get_xml_attr(device, 'name')
@@ -498,12 +523,12 @@ class PlexTV(object):
 
                         elif location_uri.startswith('playlist://'):
                             sync_media_type = 'playlist'
-                            tokens = users.Users().get_tokens(user_id=device_user_id)
+                            tokens = await database(user_data.get_tokens, user_id=device_user_id)
                             if tokens['server_token']:
-                                plex = Plex(token=tokens['server_token'])
-                                for playlist in plex.PlexServer.playlists():
-                                    if location_uri.endswith(playlist.guid):
-                                        rating_key = str(playlist.ratingKey)  # String for backwards consistency
+                                pms = pmsconnect.PmsConnect(token=tokens['server_token'])
+                                playlist_key = await pms.get_sync_playlist_rating_key(client, location_uri)
+                                if playlist_key is not None:
+                                    rating_key = playlist_key
 
                     # Filter by rating_key
                     if rating_key_filter and rating_key not in rating_key_filter:
@@ -573,10 +598,14 @@ class PlexTV(object):
 
         return session.filter_session_info(synced_items, filter_key='user_id')
 
-    def delete_sync(self, client_id, sync_id):
-        logger.info("Tautulli PlexTV :: Deleting sync item '%s'." % sync_id)
-        response = self.delete_plextv_sync(client_id=client_id, sync_id=sync_id)
-        return response.ok
+    async def delete_sync_async(self, client, client_id, sync_id):
+        logger.info("Tautulli PlexTV :: Deleting sync item '%s'.", sync_id)
+        uri = '/devices/%s/sync_items/%s' % (client_id, sync_id)
+        response = await self.request_handler.make_request_async(client, uri, request_type='DELETE',
+                                                                 return_response=True)
+        if response is None:
+            raise ConnectionError('Plex did not return a sync deletion response')
+        return response.status_code < 400
 
     def get_server_connections(self, pms_identifier='', pms_ip='', pms_port=32400, include_https=True):
 
@@ -586,6 +615,19 @@ class PlexTV(object):
 
         plextv_resources = self.get_plextv_resources(include_https=include_https,
                                                      output_format='xml')
+        return self._parse_server_connections(plextv_resources, pms_identifier, pms_ip, pms_port)
+
+    async def get_server_connections_async(self, client, pms_identifier='', pms_ip='', pms_port=32400,
+                                           include_https=True):
+        if not pms_identifier:
+            logger.error("Tautulli PlexTV :: Unable to retrieve server connections: no pms_identifier provided.")
+            return {}
+
+        resources = await self.get_plextv_resources_async(client, include_https=include_https, output_format='xml')
+        return self._parse_server_connections(resources, pms_identifier, pms_ip, pms_port)
+
+    @staticmethod
+    def _parse_server_connections(plextv_resources, pms_identifier, pms_ip, pms_port):
         try:
             xml_head = plextv_resources.getElementsByTagName('Device')
         except Exception as e:
@@ -670,14 +712,14 @@ class PlexTV(object):
 
         return server_times
 
-    def discover(self, all_servers=False):
+    async def discover(self, client, all_servers=False):
         """ Query plex for all servers online. Returns the ones you own in a selectize format """
 
         # Try to discover localhost server
         local_machine_identifier = None
-        request_handler = http_handler.HTTPHandler(urls='http://127.0.0.1:32400', timeout=1,
+        request_handler = http_handler.HTTPHandler(urls=_LOCAL_PLEX_URL, timeout=1,
                                                    ssl_verify=False, silent=True)
-        request = request_handler.make_request(uri='/identity', request_type='GET', output_format='xml')
+        request = await request_handler.make_request_async(client, '/identity', output_format='xml')
         if request:
             xml_head = request.getElementsByTagName('MediaContainer')[0]
             local_machine_identifier = xml_head.getAttribute('machineIdentifier')
@@ -687,12 +729,12 @@ class PlexTV(object):
                         'label': 'Local',
                         'ip': '127.0.0.1',
                         'port': '32400',
-                        'uri': 'http://127.0.0.1:32400',
+                        'uri': _LOCAL_PLEX_URL,
                         'local': '1',
                         'value': '127.0.0.1:32400',
                         }
 
-        servers = self.get_plextv_resources(include_https=True, output_format='xml')
+        servers = await self.get_plextv_resources_async(client, include_https=True, output_format='xml')
         clean_servers = []
 
         try:
@@ -753,25 +795,31 @@ class PlexTV(object):
         return clean_servers
 
     def get_plex_downloads(self, update_channel):
-        plex_downloads = self.get_plextv_downloads(plexpass=(update_channel == 'beta'))
+        return self._parse_plex_downloads(self.get_plextv_downloads(plexpass=(update_channel == 'beta')))
 
+    async def get_plex_downloads_async(self, client, update_channel):
+        response = await self.request_handler.make_request_async(client, self._plex_downloads_uri(update_channel == 'beta'))
+        return await decode_response(self._parse_plex_downloads, response, body_size=len(response or b''))
+
+    @staticmethod
+    def _parse_plex_downloads(plex_downloads):
         try:
             return json.loads(plex_downloads)
         except Exception as e:
             logger.warn("Tautulli PlexTV :: Unable to load JSON for get_plex_updates: %s", e)
             return {}
 
-    def get_plex_update(self):
+    async def get_plex_update_async(self, client, filesystem, pms_connect):
         logger.debug("Tautulli PlexTV :: Retrieving current server version.")
 
-        pms_connect = pmsconnect.PmsConnect()
-        pms_connect.set_server_version()
+        await pms_connect.set_server_version_async(client, filesystem)
+        update_channel = await pms_connect.get_server_update_channel_async(client)
 
-        update_channel = pms_connect.get_server_update_channel()
+        logger.debug("Tautulli PlexTV :: Plex update channel is %s.", update_channel)
+        return self._plex_update_info(await self.get_plex_downloads_async(client, update_channel))
 
-        logger.debug("Tautulli PlexTV :: Plex update channel is %s." % update_channel)
-        available_downloads = self.get_plex_downloads(update_channel=update_channel)
-
+    @staticmethod
+    def _plex_update_info(available_downloads):
         if not available_downloads:
             return {}
 
@@ -819,8 +867,13 @@ class PlexTV(object):
         return download_info
 
     def get_plexpass_status(self):
-        account_data = self.get_plextv_user_details(output_format='xml')
+        return self._parse_plexpass_status(self.get_plextv_user_details(output_format='xml'))
 
+    async def get_plexpass_status_async(self, client):
+        return self._parse_plexpass_status(await self.get_plextv_user_details_async(client, output_format='xml'))
+
+    @staticmethod
+    def _parse_plexpass_status(account_data):
         try:
             subscription = account_data.getElementsByTagName('subscription')
         except Exception as e:
@@ -861,8 +914,8 @@ class PlexTV(object):
 
         return devices_list
 
-    def get_plex_account_details(self):
-        account_data = self.get_plextv_user_details(output_format='xml')
+    async def get_plex_account_details(self, client):
+        account_data = await self.get_plextv_user_details_async(client, output_format='xml')
 
         try:
             xml_head = account_data.getElementsByTagName('user')
@@ -890,8 +943,17 @@ class PlexTV(object):
         if not ip_address or not helpers.is_valid_ip(ip_address):
             return
 
-        geoip_data = self.get_plextv_geoip(ip_address=ip_address, output_format='xml')
+        return self._parse_geoip_lookup(self.get_plextv_geoip(ip_address=ip_address, output_format='xml'))
 
+    async def get_geoip_lookup_async(self, client, ip_address=''):
+        if not ip_address or not helpers.is_valid_ip(ip_address):
+            return
+
+        return await self.request_handler.make_request_async(client, _GEOIP_URI % ip_address, output_format='xml',
+                                                             callback=self._parse_geoip_lookup)
+
+    @staticmethod
+    def _parse_geoip_lookup(geoip_data):
         try:
             xml_head = geoip_data.getElementsByTagName('location')
         except Exception as e:
@@ -934,7 +996,15 @@ class PlexTV(object):
         return False
 
     def check_token(self):
-        response = self.ping_plextv(return_response=True)
+        return self._token_status(self.ping_plextv(return_response=True))
+
+    async def check_token_async(self, client):
+        response = await self.request_handler.make_request_async(
+            client, _PING_URI, return_response=True, raise_errors=False)
+        return self._token_status(response)
+
+    @staticmethod
+    def _token_status(response):
         if response is not None:
             if response.status_code == 401:
                 return False

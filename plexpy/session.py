@@ -163,15 +163,13 @@ def filter_session_info(list_of_dicts, filter_key=None):
     if not session_user_id:
         return list_of_dicts
 
+    list_of_dicts = friendly_name_to_username(list_of_dicts)
+    if filter_key == 'user_id':
+        return [d for d in list_of_dicts if str(d.get('user_id', '')) == session_user_id]
+
     session_library_ids = get_session_shared_libraries()
     session_library_filters = get_session_library_filters()
-
-    list_of_dicts = friendly_name_to_username(list_of_dicts)
-
-    if filter_key == 'user_id' and session_user_id:
-        return [d for d in list_of_dicts if str(d.get('user_id','')) == session_user_id]
-
-    elif filter_key == 'section_id' and session_library_ids:
+    if filter_key == 'section_id' and session_library_ids:
         new_list_of_dicts = []
 
         for d in list_of_dicts:
@@ -224,6 +222,24 @@ def mask_session_info(list_of_dicts, mask_metadata=True):
     session_library_ids = get_session_shared_libraries()
     session_library_filters = get_session_library_filters()
 
+    return _mask_session_info(list_of_dicts, session_user_id, session_user, session_library_ids,
+                              session_library_filters, mask_metadata)
+
+
+async def mask_session_info_async(list_of_dicts, client, database_work, mask_metadata=True):
+    session_user_id = get_session_user_id()
+    if not session_user_id:
+        return list_of_dicts
+
+    user = await users.Users().get_details_async(client, database_work, user_id=session_user_id)
+    library_ids = tuple(str(section_id) for section_id in user['shared_libraries'])
+    library_filters = await database_work(get_session_library_filters)
+    return _mask_session_info(list_of_dicts, session_user_id, get_session_user(), library_ids,
+                              library_filters, mask_metadata)
+
+
+def _mask_session_info(list_of_dicts, session_user_id, session_user, session_library_ids,
+                       session_library_filters, mask_metadata):
     keys_to_mask = {
         'user_id': '',
         'user': 'Plex User',

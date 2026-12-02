@@ -1,9 +1,12 @@
+import asyncio
+
 from plexpy import webstate
 import pytest
 
 import plexpy
 import plexpy.config
 from plexpy import versioncheck, webserve
+from tests.web_helpers import run_web
 
 
 @pytest.fixture
@@ -38,20 +41,22 @@ def test_flatpak_update_does_nothing(flatpak, monkeypatch):
 
 
 @pytest.mark.parametrize('same_release, expected', [(False, 'release'), (True, False)])
-def test_flatpak_update_is_a_release_never_a_commit(flatpak, monkeypatch, same_release, expected):
-    monkeypatch.setattr(versioncheck, 'check_github', lambda **kwargs: None)
+def test_flatpak_update_is_a_release_never_a_commit(flatpak, app_config, monkeypatch, same_release, expected):
+    async def check_github(*args):
+        return 'def456', 3, {'tag_name': 'v2.0.0' if same_release else 'v2.1.0', 'target_commitish': 'def456'}
+
+    monkeypatch.setattr(versioncheck, '_check_github', check_github)
     monkeypatch.setattr(plexpy, 'CURRENT_VERSION', 'abc123')
     monkeypatch.setattr(plexpy, 'LATEST_VERSION', 'def456')
     monkeypatch.setattr(plexpy, 'COMMITS_BEHIND', 3)
-    monkeypatch.setattr(plexpy, 'LATEST_RELEASE', 'v2.0.0' if same_release else 'v2.1.0')
     monkeypatch.setattr(plexpy.common, 'BRANCH', 'nightly')
     monkeypatch.setattr(plexpy.common, 'RELEASE', 'v2.0.0')
     monkeypatch.setattr(plexpy, 'WIN_SYS_TRAY_ICON', None)
     monkeypatch.setattr(plexpy, 'MAC_SYS_TRAY_ICON', None)
 
-    versioncheck.check_update()
+    asyncio.run(versioncheck.check_update(None))
 
-    assert plexpy.UPDATE_AVAILABLE == ('release' if not same_release else False)
+    assert plexpy.UPDATE_AVAILABLE == expected
 
 
 @pytest.fixture
@@ -67,21 +72,19 @@ def github(flatpak, app_config, monkeypatch):
     monkeypatch.setattr(versioncheck, 'github_cache',
                         lambda name, github_data=None, use_cache=True: data[name] if github_data is None else None)
     monkeypatch.setattr(plexpy, 'CURRENT_VERSION', 'abc123')
-    shutdowns = []
-    monkeypatch.setattr(plexpy, 'shutdown', lambda **kwargs: shutdowns.append(kwargs))
-    return shutdowns
+    monkeypatch.setattr(plexpy, 'SIGNAL', None)
 
 
 def test_flatpak_never_updates_itself(github):
-    versioncheck.check_github(scheduler=True)
+    asyncio.run(versioncheck.check_update(None, scheduler=True, use_cache=True))
 
     assert plexpy.COMMITS_BEHIND > 0
-    assert github == []
+    assert plexpy.SIGNAL is None
 
 
 def test_flatpak_skips_ci_commits_on_nightly(github, caplog):
     with caplog.at_level('DEBUG', logger='tautulli'):
-        versioncheck.check_github()
+        asyncio.run(versioncheck.check_update(None, use_cache=True))
 
     assert 'Flatpak 1 commits behind' in caplog.text
     assert plexpy.COMMITS_BEHIND == 1
@@ -90,11 +93,16 @@ def test_flatpak_skips_ci_commits_on_nightly(github, caplog):
 
 @pytest.mark.parametrize('update_available, expected', [('release', 'flatpak'), (False, 'flatpak')])
 def test_update_check_reports_flatpak(flatpak, app_config, monkeypatch, update_available, expected):
-    monkeypatch.setattr(versioncheck, 'check_update', lambda: None)
-    monkeypatch.setattr(plexpy, 'INSTALL_TYPE', 'flatpak')
-    monkeypatch.setattr(plexpy, 'UPDATE_AVAILABLE', update_available)
+    async def check_github(*args):
+        if update_available:
+            return 'def456', 1, {'tag_name': 'v99.0.0', 'target_commitish': 'def456'}
+        return 'abc123', 0, None
 
-    assert webserve.WebInterface().update_check()['install_type'] == expected
+    monkeypatch.setattr(versioncheck, '_check_github', check_github)
+    monkeypatch.setattr(plexpy, 'INSTALL_TYPE', 'flatpak')
+    monkeypatch.setattr(plexpy, 'CURRENT_VERSION', 'abc123')
+
+    assert run_web(webserve.WebInterface().update_check())['install_type'] == expected
 
 
 def test_update_endpoint_redirects_flatpak(flatpak, app_config, monkeypatch):

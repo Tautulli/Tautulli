@@ -2,13 +2,15 @@
 
 import queue
 
+import httpx
 import pytest
 import requests
 
 import plexpy
 from plexpy import http_handler
 from plexpy import plextv
-from plexpy import webserve
+from tests.test_async_requests import upstream as upstream
+from tests.web_helpers import make_app, request
 
 BAD = "bad-token"
 
@@ -105,10 +107,17 @@ def test_check_token_clears_flag_after_a_good_ping(env):
     assert plexpy.PLEXTV_BAD_TOKEN is None
 
 
-def test_check_pms_token_answers_401_for_a_bad_token(env, monkeypatch):
-    from plexpy import webstate
-    env.status = 401
-    monkeypatch.setattr(webstate.response, "status", 200, raising=False)
-    webserve.WebInterface().check_pms_token()
-    assert webstate.response.status == 401
+def test_check_pms_token_answers_401_for_a_bad_token(env, app_config, monkeypatch, upstream):
+    async def receive(outbound):
+        assert outbound.url.path == "/api/v2/ping"
+        assert outbound.headers["X-Plex-Token"] == BAD
+        return httpx.Response(401)
+
+    upstream(receive)
+    app = make_app(app_config, monkeypatch)
+
+    status, _ = request(app, "GET", "/check_pms_token")
+
+    assert status == "401 Unauthorized"
     assert plexpy.PLEXTV_BAD_TOKEN == BAD
+    assert env.queue.get_nowait() == {"notify_action": "on_tokenexpired"}

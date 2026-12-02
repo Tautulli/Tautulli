@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import zlib
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from typing import NoReturn
 
 import anyio.lowlevel
@@ -51,12 +53,14 @@ class GZipMiddleware:
         thread_minimum_size: int = 128 * 1024,  # 128 KiB
         *,
         exclude_content_types: tuple[str, ...] = DEFAULT_EXCLUDED_CONTENT_TYPES,
+        compression_admission: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         self.app = app
         self.minimum_size = minimum_size
         self.compresslevel = compresslevel
         self.thread_minimum_size = thread_minimum_size
         self.exclude_content_types = _normalize_content_types(exclude_content_types)
+        self.compression_admission = compression_admission
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":  # pragma: no cover
@@ -65,13 +69,14 @@ class GZipMiddleware:
 
         headers = Headers(scope=scope)
         responder: ASGIApp
-        if "gzip" in headers.get("Accept-Encoding", ""):
+        if _accepts_gzip(headers.getlist("accept-encoding")):
             responder = GZipResponder(
                 self.app,
                 self.minimum_size,
                 compresslevel=self.compresslevel,
                 thread_minimum_size=self.thread_minimum_size,
                 exclude_content_types=self.exclude_content_types,
+                compression_admission=self.compression_admission,
             )
         else:
             responder = IdentityResponder(self.app, self.minimum_size, exclude_content_types=self.exclude_content_types)
@@ -196,12 +201,19 @@ class GZipResponder(IdentityResponder):
         *,
         thread_minimum_size: int = 128 * 1024,  # 128 KiB
         exclude_content_types: tuple[str, ...] = DEFAULT_EXCLUDED_CONTENT_TYPES,
+        compression_admission: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         super().__init__(app, minimum_size, exclude_content_types=exclude_content_types)
 
         self.compresslevel = compresslevel
         self.thread_minimum_size = thread_minimum_size
         self._compressor: zlib._Compress | None = None
+        self._compression_admission = compression_admission
+        self._resources = ExitStack()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with self._resources:
+            await super().__call__(scope, receive, send)
 
     @property
     def compressor(self) -> zlib._Compress:
@@ -210,6 +222,10 @@ class GZipResponder(IdentityResponder):
         return self._compressor
 
     async def apply_compression(self, body: bytes, *, more_body: bool) -> bytes:
+        if (self._compressor is None and self._compression_admission is not None
+                and (more_body or len(body) >= self.thread_minimum_size)):
+            # Reserve streaming encoders before response headers are forwarded.
+            self._resources.enter_context(self._compression_admission())
         if len(body) >= self.thread_minimum_size:
             # Compressing large chunks inline would block the event loop.
             limiter = _get_gzip_capacity_limiter()
@@ -224,6 +240,31 @@ class GZipResponder(IdentityResponder):
 
 async def unattached_send(message: Message) -> NoReturn:
     raise RuntimeError("send awaitable not set")  # pragma: no cover
+
+
+def _accepts_gzip(headers: list[str]) -> bool:
+    preferred = (0.0, "")
+    for header in headers:
+        for member in header.split(","):
+            coding, *parameters = member.lower().split(";")
+            coding = coding.strip()
+            if coding not in ("gzip", "identity", "x-gzip"):
+                continue
+
+            quality = 1.0
+            for parameter in parameters:
+                name, _, value = parameter.partition("=")
+                if name.strip() == "q":
+                    try:
+                        quality = float(value)
+                    except ValueError:
+                        quality = 0.0
+                    break
+            if 0 < quality <= 1:
+                # Preserve the prior preference order for equally weighted explicit codings.
+                preferred = max(preferred, (quality, coding))
+
+    return preferred[1] in ("gzip", "x-gzip")
 
 
 def _normalize_content_types(content_types: tuple[str, ...]) -> tuple[str, ...]:

@@ -15,6 +15,8 @@ from ._decoders import (
     SUPPORTED_DECODERS,
     ByteChunker,
     ContentDecoder,
+    DeflateDecoder,
+    GZipDecoder,
     IdentityDecoder,
     LineDecoder,
     MultiDecoder,
@@ -23,6 +25,7 @@ from ._decoders import (
 )
 from ._exceptions import (
     CookieConflict,
+    DecodingError,
     HTTPStatusError,
     RequestNotRead,
     ResponseNotRead,
@@ -696,7 +699,7 @@ class Response:
 
         return _parse_content_type_charset(content_type)
 
-    def _get_content_decoder(self) -> ContentDecoder:
+    def _get_content_decoder(self, *, max_bytes: int | None = None) -> ContentDecoder:
         """
         Returns a decoder instance which can be used to decode the raw byte
         content, depending on the Content-Encoding used in the response.
@@ -704,13 +707,21 @@ class Response:
         if not hasattr(self, "_decoder"):
             decoders: list[ContentDecoder] = []
             values = self.headers.get_list("content-encoding", split_commas=True)
+            if max_bytes is not None and len(values) > 4:
+                raise DecodingError("Too many encodings for a bounded HTTP response")
             for value in values:
                 value = value.strip().lower()
                 try:
                     decoder_cls = SUPPORTED_DECODERS[value]
-                    decoders.append(decoder_cls())
                 except KeyError:
                     continue
+                if max_bytes is not None and value != "identity":
+                    # Check every layer before it can allocate its decoded output.
+                    if decoder_cls not in (DeflateDecoder, GZipDecoder):
+                        raise DecodingError(f"Unsupported encoding for a bounded HTTP response: {value}")
+                    decoders.append(decoder_cls(max_bytes=max_bytes))
+                else:
+                    decoders.append(decoder_cls())
 
             if len(decoders) == 1:
                 self._decoder = decoders[0]
@@ -971,16 +982,19 @@ class Response:
             with request_context(request=self._request):
                 self.stream.close()
 
-    async def aread(self) -> bytes:
+    async def aread(self, *, max_bytes: int | None = None) -> bytes:
         """
-        Read and return the response content.
+        Read and return the response content, optionally limiting wire and decoded bytes.
         """
         if not hasattr(self, "_content"):
-            self._content = b"".join([part async for part in self.aiter_bytes()])
+            chunks = self.aiter_bytes() if max_bytes is None else self.aiter_bytes(max_bytes=max_bytes)
+            self._content = b"".join([part async for part in chunks])
+        if max_bytes is not None and len(self._content) > max_bytes:
+            raise DecodingError("HTTP response body exceeds its byte limit")
         return self._content
 
     async def aiter_bytes(
-        self, chunk_size: int | None = None
+        self, chunk_size: int | None = None, *, max_bytes: int | None = None
     ) -> typing.AsyncIterator[bytes]:
         """
         A byte-iterator over the decoded response content.
@@ -991,10 +1005,12 @@ class Response:
             for i in range(0, len(self._content), max(chunk_size, 1)):
                 yield self._content[i : i + chunk_size]
         else:
-            decoder = self._get_content_decoder()
+            decoder = self._get_content_decoder(max_bytes=max_bytes)
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
                 async for raw_bytes in self.aiter_raw():
+                    if max_bytes is not None and self.num_bytes_downloaded > max_bytes:
+                        raise DecodingError("HTTP response body exceeds its byte limit")
                     decoded = decoder.decode(raw_bytes)
                     for chunk in chunker.decode(decoded):
                         yield chunk

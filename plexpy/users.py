@@ -44,6 +44,41 @@ def refresh_users():
         logger.error("Tautulli Users :: No PMS identifier, cannot refresh users. Verify server in settings.")
         return
 
+    return _store_refreshed_users(result)
+
+
+async def refresh_users_async(client, database_work):
+    logger.info("Tautulli Users :: Requesting users list refresh...")
+    if not plexpy.CONFIG.PMS_IDENTIFIER:
+        logger.error("Tautulli Users :: No PMS identifier, cannot refresh users. Verify server in settings.")
+        return
+
+    plex_tv = await database_work(plextv.PlexTV)
+    result = await plex_tv.get_full_users_list_async(client)
+    return await database_work(_store_refreshed_users, result)
+
+
+
+def submit_refresh():
+    jobs = plexpy._BACKGROUND_JOBS
+    if jobs is not None:
+        try:
+            return jobs.submit(refresh_users_async(jobs.plex_client, jobs.run_database))
+        except BlockingIOError:
+            logger.warning("Tautulli Users :: Background worker could not accept a users refresh.")
+
+
+async def wait_for_refresh():
+    refresh = submit_refresh()
+    if refresh is not None:
+        try:
+            return await refresh.wait()
+        except BlockingIOError:
+            return False
+    return False
+
+
+def _store_refreshed_users(result):
     if result:
         monitor_db = database.MonitorDatabase()
 
@@ -456,8 +491,9 @@ class Users(object):
             except Exception as e:
                 logger.exception("Tautulli Users :: Unable to execute database query for set_config: %s." % e)
 
-    def get_details(self, user_id=None, user=None, email=None, include_last_seen=False, include_archived=False):
-        default_return = {'row_id': 0,
+    @staticmethod
+    def _local_user_details():
+        return {'row_id': 0,
                           'user_id': 0,
                           'username': 'Local',
                           'friendly_name': 'Local',
@@ -476,8 +512,9 @@ class Users(object):
                           'last_seen': None
                           }
 
+    def get_details(self, user_id=None, user=None, email=None, include_last_seen=False, include_archived=False):
         if user_id in (None, '') and not user and not email:
-            return default_return
+            return self._local_user_details()
 
         user_details = self.get_user_details(user_id=user_id, user=user, email=email,
                                              include_last_seen=include_last_seen,
@@ -504,7 +541,20 @@ class Users(object):
                             % (user_id if user_id else user))
                 # If there is no user data we must return something
                 # Use "Local" user to retain compatibility with PlexWatch database value
-                return default_return
+                return self._local_user_details()
+
+    async def get_details_async(self, client, database_work, *, user_id=None, user=None, email=None):
+        if user_id in (None, '') and not user and not email:
+            return self._local_user_details()
+
+        user_details = await database_work(self.get_user_details, user_id=user_id, user=user, email=email)
+        if not user_details:
+            logger.warn("Tautulli Users :: Unable to retrieve user %s from database. Requesting user list refresh.",
+                        user_id or user)
+            await refresh_users_async(client, database_work)
+            user_details = await database_work(self.get_user_details, user_id=user_id, user=user, email=email)
+
+        return user_details or self._local_user_details()
 
     def get_user_details(self, user_id=None, user=None, email=None, include_last_seen=False,
                          include_archived=False):

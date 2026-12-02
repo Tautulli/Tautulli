@@ -16,19 +16,22 @@
 #  along with PlexPy.  If not, see <http://www.gnu.org/licenses/>.
 
 import asyncio
+from functools import partial
 from http.cookiejar import DefaultCookiePolicy
 from multiprocessing.dummy import Pool as ThreadPool
 from urllib.parse import urljoin
 
-import httpx
 import requests
 import requests.adapters
 import urllib3
 
 import plexpy
-from plexpy.async_http import AsyncHTTPClient
 from plexpy import helpers
 from plexpy import logger
+from plexpy.request import decode_response, request_response2_async
+
+
+_MAX_ORIGIN_REQUESTS = 10
 
 
 # One shared session so every PMS/plex.tv operation reuses pooled
@@ -40,35 +43,6 @@ _session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
 _adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=25)
 _session.mount('http://', _adapter)
 _session.mount('https://', _adapter)
-
-
-class AsyncPlexClient:
-    """Pool outbound Plex connections for one ASGI application lifetime."""
-
-    def __init__(self):
-        self._http = AsyncHTTPClient()
-
-    async def aclose(self):
-        await self._http.aclose()
-
-    async def get(self, handler, uri):
-        urls = handler._request_urls(uri)
-        timeout = httpx.Timeout(handler._default_timeout, pool=None)
-
-        def fetch(url):
-            return self._http.request('GET', url, headers=handler.headers, timeout=timeout,
-                                      verify=handler.ssl_verify, follow_redirects=True)
-
-        if len(urls) == 1:
-            return await fetch(urls[0])
-
-        tasks = [asyncio.create_task(fetch(url)) for url in urls]
-        try:
-            return await next(iter(asyncio.as_completed(tasks)))
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class HTTPHandler(object):
@@ -86,7 +60,7 @@ class HTTPHandler(object):
             self.urls = urls
 
         if headers:
-            self.headers = headers
+            self.headers = dict(headers)
         else:
             self.headers = {
                 'X-Plex-Product': plexpy.common.PRODUCT,
@@ -128,6 +102,14 @@ class HTTPHandler(object):
     def _request_urls(self, uri):
         return [urljoin(str(url), str(uri)) for url in self.urls]
 
+    def _request_headers(self, headers, no_token):
+        request_headers = requests.structures.CaseInsensitiveDict(self.headers)
+        if no_token:
+            request_headers.pop('X-Plex-Token', None)
+        if headers:
+            request_headers.update(headers)
+        return request_headers
+
     def make_request(self,
                      uri=None,
                      headers=None,
@@ -165,15 +147,7 @@ class HTTPHandler(object):
         if uri:
             request_urls = self._request_urls(self.uri)
 
-            # Build the headers per request instead of mutating the
-            # handler's base headers (no_token would otherwise remove the
-            # token for all later requests on this handler)
-            request_headers = dict(self.headers)
-            if no_token:
-                request_headers.pop('X-Plex-Token', None)
-            if headers:
-                request_headers.update(headers)
-            self.request_headers = request_headers
+            self.request_headers = self._request_headers(headers, no_token)
 
             responses = []
             for r in self._http_requests_pool(request_urls):
@@ -185,7 +159,66 @@ class HTTPHandler(object):
             logger.warn("HTTP request made but no uri endpoint provided.")
             return None
 
-    def _http_requests_pool(self, urls, workers=10, chunk=None):
+    async def make_request_async(self, client, uri=None, headers=None, data=None, request_type='GET',
+                                 output_format='raw', return_response=False, return_type=False,
+                                 no_token=False, timeout=None, callback=None, raise_errors=True,
+                                 silent=None, **request_kwargs):
+        """Send a Plex request within the caller's async HTTP budget.
+
+        Each call owns its options so one handler can serve concurrent callers.
+        """
+        method = request_type.upper()
+        if method not in self._valid_request_types:
+            logger.warn("HTTP request made but unsupported request type given.")
+            return None
+        if not uri:
+            logger.warn("HTTP request made but no uri endpoint provided.")
+            return None
+
+        silent = self._silent if silent is None else silent
+        headers = self._request_headers(headers, no_token)
+        output_format = output_format.lower()
+        fetch = partial(request_response2_async, client, method=method, auto_raise=raise_errors,
+                        verify=self.ssl_verify, timeout=timeout or self._default_timeout,
+                        headers=headers, data=data, **request_kwargs)
+
+        async def send(url):
+            result, error, details = await fetch(url)
+            if error is not None:
+                if not silent:
+                    logger.error("Failed to access uri endpoint %s. %s", uri, error)
+                    if details:
+                        logger.debug("Server responded with message: %s", details)
+                return None
+            format_response = partial(self._response_output, result, uri=uri, output_format=output_format,
+                                      return_response=return_response, return_type=return_type,
+                                      callback=callback, silent=silent)
+            if not return_response and (callback or output_format in ('text', 'dict', 'json', 'xml')):
+                return await decode_response(format_response, http_response=result)
+            return format_response()
+
+        urls = self._request_urls(uri)
+        if len(urls) == 1:
+            return await send(urls[0])
+
+        first_result = []
+        remaining = iter(urls)
+
+        async def send_remaining():
+            for url in remaining:
+                output = await send(url)
+                if not first_result:
+                    first_result.append(output)
+
+        # Callers expect each origin to receive the request and observe the
+        # first completed result. A bounded set of tasks drains the origins.
+        async with asyncio.TaskGroup() as group:
+            for _ in range(min(len(urls), _MAX_ORIGIN_REQUESTS)):
+                group.create_task(send_remaining())
+
+        return first_result[0] if first_result else None
+
+    def _http_requests_pool(self, urls, workers=_MAX_ORIGIN_REQUESTS, chunk=None):
         """Generator function to request urls in chunks"""
         # From cpython
         if chunk is None:
@@ -240,41 +273,38 @@ class HTTPHandler(object):
             if not self._silent:
                 logger.error(error_msg + "Uncaught exception: %s", e)
 
-        if not err and self.return_response:
-            return r
-        elif err:
+        if not err:
+            return self._response_output(r, uri=self.uri, output_format=self.output_format,
+                                         return_response=self.return_response, return_type=self.return_type,
+                                         callback=self.callback, silent=self._silent)
+
+    @staticmethod
+    def _response_output(result, *, uri, output_format, return_response, return_type, callback, silent):
+        if return_response:
+            return result
+        if result.status_code not in (200, 201):
             return None
 
-        response_status = r.status_code
-        response_content = r.content
-        response_headers = r.headers
-
-        if response_status in (200, 201):
-            return self._http_format_output(response_content, response_headers)
-
-    def _http_format_output(self, response_content, response_headers):
-        """Formats the request response to the desired type"""
         try:
-            if self.output_format == 'text':
-                output = response_content.decode('utf-8', 'ignore')
-            elif self.output_format == 'dict':
-                output = helpers.convert_xml_to_dict(response_content)
-            elif self.output_format == 'json':
-                output = helpers.convert_xml_to_json(response_content)
-            elif self.output_format == 'xml':
-                output = helpers.parse_xml(response_content)
+            content = result.content
+            if output_format == 'text':
+                output = content.decode('utf-8', 'ignore')
+            elif output_format == 'dict':
+                output = helpers.convert_xml_to_dict(content)
+            elif output_format == 'json':
+                output = helpers.convert_xml_to_json(content)
+            elif output_format == 'xml':
+                output = helpers.parse_xml(content)
             else:
-                output = response_content
+                output = content
 
-            if self.callback:
-                return self.callback(output)
-
-            if self.return_type:
-                return output, response_headers['Content-Type']
-
+            if callback:
+                return callback(output)
+            if return_type:
+                return output, result.headers['Content-Type']
             return output
 
         except Exception as e:
-            if not self._silent:
-                logger.warn("Failed format response from uri %s to %s error %s" % (self.uri, self.output_format, e))
+            if not silent:
+                logger.warn("Failed format response from uri %s to %s error %s", uri, output_format, e)
             return None

@@ -28,14 +28,13 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlencode
 from urllib.parse import urlparse
 
 import bleach
 import paho.mqtt.client
 import paho.mqtt.publish
 import requests
-from requests.auth import HTTPBasicAuth
+from anyio import to_thread
 
 try:
     from cryptography.hazmat.primitives import hashes
@@ -464,12 +463,15 @@ def available_notification_actions(agent_id=None):
     return actions
 
 
-def get_agent_class(agent_id=None, config=None):
+def _agent_class(agent_id):
     if str(agent_id).isdigit():
-        agent = get_notify_agents(return_dict=True).get(int(agent_id), {}).get('class', Notifier)
+        return get_notify_agents(return_dict=True).get(int(agent_id), {}).get('class', Notifier)
+
+
+def get_agent_class(agent_id=None, config=None):
+    agent = _agent_class(agent_id)
+    if agent:
         return agent(config=config)
-    else:
-        return None
 
 
 def get_notify_agents(return_dict=False):
@@ -610,6 +612,18 @@ def get_notifier_config(notifier_id=None, mask_passwords=False, load_config_opti
     return result
 
 
+async def get_notifier_config_async(client, run_database, run_legacy, /, notifier_id=None, mask_passwords=False):
+    result = await run_database(get_notifier_config, notifier_id=notifier_id,
+                                mask_passwords=mask_passwords, load_config_options=False)
+    if result:
+        agent = get_agent_class(agent_id=result['agent_id'], config=result['config'])
+        if isinstance(agent, _DeviceHTTPNotifier):
+            result['config_options'] = await agent.device_config_options(client, mask_passwords)
+        else:
+            result['config_options'] = await run_legacy(agent.return_config_options, mask_passwords=mask_passwords)
+    return result
+
+
 def add_notifier_config(agent_id=None, **kwargs):
     if str(agent_id).isdigit():
         agent_id = int(agent_id)
@@ -660,7 +674,7 @@ def add_notifier_config(agent_id=None, **kwargs):
 
 
 def set_notifier_config(notifier_id=None, **kwargs):
-    notifier = get_notifier_config(notifier_id=notifier_id)
+    notifier = get_notifier_config(notifier_id=notifier_id, load_config_options=False)
     if not notifier:
         logger.error("Tautulli Notifiers :: Unable to update notification agent: invalid notifier_id %s."
                      % notifier_id)
@@ -724,20 +738,24 @@ def set_notifier_config(notifier_id=None, **kwargs):
         return False
 
 
-def send_notification(notifier_id=None, subject='', body='', notify_action='', notification_id=None,
-                      notifier_config=None, **kwargs):
-    if notifier_config is None:
-        notifier_config = get_notifier_config(notifier_id=notifier_id, load_config_options=False)
-    if notifier_config:
-        agent = get_agent_class(agent_id=notifier_config['agent_id'],
-                                config=notifier_config['config'])
-        return agent.notify(subject=subject,
-                            body=body,
-                            action=notify_action.split('on_')[-1],
-                            notification_id=notification_id,
-                            **kwargs)
-    else:
-        logger.warn("Tautulli Notifiers :: Notification requested but no notifier_id received.")
+async def send_notification(client, run_database, run_legacy, subject, body, notify_action, notification_id,
+                            notifier_config, /, **kwargs):
+    agent = _agent_class(notifier_config['agent_id'])
+    delivery = dict(
+        subject=subject,
+        body=body,
+        action=notify_action.split('on_')[-1],
+        notification_id=notification_id,
+        **kwargs,
+    )
+    config = notifier_config['config']
+    if issubclass(agent, _HTTPNotifier):
+        return await agent(config=config).notify(client, run_database, **delivery)
+
+    def deliver():
+        return agent(config=config).notify(**delivery)
+
+    return await run_legacy(deliver)
 
 
 def validate_conditions(custom_conditions):
@@ -951,6 +969,14 @@ class PrettyMetadata(object):
 
     def get_image(self):
         result = pmsconnect.PmsConnect().get_image(img=self.parameters.get('poster_thumb', ''))
+        return self._format_image(result)
+
+    async def get_image_async(self, client, run_database):
+        plex = await run_database(pmsconnect.PmsConnect)
+        result = await plex.get_image_async(client, img=self.parameters.get('poster_thumb', ''))
+        return self._format_image(result)
+
+    def _format_image(self, result):
         if result and result[0]:
             poster_content = result[0]
             poster_filename = 'poster_{}.png'.format(self.parameters['rating_key'])
@@ -991,25 +1017,29 @@ class Notifier(object):
     def return_default_config(self):
         return self._DEFAULT_CONFIG.copy()
 
-    def notify(self, subject='', body='', action='', **kwargs):
+    def _valid_message(self, subject, body):
         if self.NAME not in ('Script', 'Webhook'):
             if not subject and self.config.get('incl_subject', True):
                 logger.error("Tautulli Notifiers :: %s notification subject cannot be blank." % self.NAME)
-                return
+                return False
             elif not body:
                 logger.error("Tautulli Notifiers :: %s notification body cannot be blank." % self.NAME)
-                return
+                return False
+        return True
 
-        return self.agent_notify(subject=subject, body=body, action=action, **kwargs)
+    def notify(self, subject='', body='', action='', **kwargs):
+        if self._valid_message(subject, body):
+            return self.agent_notify(subject=subject, body=body, action=action, **kwargs)
 
     def agent_notify(self, subject='', body='', action='', **kwargs):
         pass
 
     def make_request(self, url, method='POST', **kwargs):
         logger.info("Tautulli Notifiers :: Sending {name} notification...".format(name=self.NAME))
-        response, err_msg, req_msg = request.request_response2(url, method, **kwargs)
+        return self._request_result(*request.request_response2(url, method, **kwargs))
 
-        if response and not err_msg:
+    def _request_result(self, response, err_msg, req_msg):
+        if response is not None and response.status_code < 400 and not err_msg:
             logger.info("Tautulli Notifiers :: {name} notification sent.".format(name=self.NAME))
             return True
 
@@ -1042,7 +1072,38 @@ class Notifier(object):
         return config_options
 
 
-class BOXCAR(Notifier):
+class _HTTPNotifier(Notifier):
+    async def notify(self, client, run_database, /, subject='', body='', action='', **kwargs):
+        if self._valid_message(subject, body):
+            return await self.agent_notify(
+                client, run_database, subject=subject, body=body, action=action, **kwargs,
+            )
+
+    async def make_request(self, client, url, method='POST', **kwargs):
+        logger.info("Tautulli Notifiers :: Sending %s notification...", self.NAME)
+        result = await request.request_response2_async(client, url, method, **kwargs)
+        return self._request_result(*result)
+
+
+class _DeviceHTTPNotifier(_HTTPNotifier):
+    async def device_config_options(self, client, mask_passwords):
+        devices = await self.get_devices(client)
+        options = self._return_config_options(devices)
+        if mask_passwords:
+            helpers.mask_config_passwords(options)
+        return options
+
+    async def _device_response(self, client, url, **kwargs):
+        response, error, details = await request.request_response2_async(client, url, **kwargs)
+        if error:
+            logger.error("Tautulli Notifiers :: Unable to retrieve %s devices list: %s", self.NAME, error)
+            if details:
+                logger.debug("Tautulli Notifiers :: Request response: %s", details)
+        elif response.status_code == 200:
+            return await request.decode_response(response.json, http_response=response)
+
+
+class BOXCAR(_HTTPNotifier):
     """
     Boxcar notifications
     """
@@ -1051,14 +1112,14 @@ class BOXCAR(Notifier):
                        'sound': ''
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         data = {'user_credentials': self.config['token'],
                 'notification[title]': subject,
                 'notification[long_message]': body,
                 'notification[sound]': self.config['sound']
                 }
 
-        return self.make_request('https://new.boxcar.io/api/notifications', params=data)
+        return await self.make_request(client, 'https://new.boxcar.io/api/notifications', params=data)
 
     def get_sounds(self):
         sounds = {'': '',
@@ -1149,7 +1210,7 @@ class BROWSER(Notifier):
         return config_option
 
 
-class DISCORD(Notifier):
+class DISCORD(_HTTPNotifier):
     """
     Discord Notifications
     """
@@ -1169,7 +1230,7 @@ class DISCORD(Notifier):
                        'music_provider': ''
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, run_database, /, subject='', body='', action='', **kwargs):
         if self.config['incl_subject']:
             text = subject + '\r\n' + body
         else:
@@ -1189,7 +1250,7 @@ class DISCORD(Notifier):
             # Grab formatted metadata
             pretty_metadata = PrettyMetadata(kwargs['parameters'])
 
-            image = pretty_metadata.get_image()
+            image = await pretty_metadata.get_image_async(client, run_database)
             if image:
                 files = {'files[0]': image}
 
@@ -1248,9 +1309,9 @@ class DISCORD(Notifier):
 
         if files:
             files['payload_json'] = (None, json.dumps(data), 'application/json')
-            return self.make_request(self.config['hook'], params=params, files=files)
+            return await self.make_request(client, self.config['hook'], params=params, files=files)
         else:
-            return self.make_request(self.config['hook'], params=params, json=data)
+            return await self.make_request(client, self.config['hook'], params=params, json=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'Discord Webhook URL',
@@ -1731,7 +1792,7 @@ class FACEBOOK(Notifier):
         return config_option
 
 
-class GOTIFY(Notifier):
+class GOTIFY(_HTTPNotifier):
     """
     Gotify notifications
     """
@@ -1747,7 +1808,7 @@ class GOTIFY(Notifier):
                        'music_provider': ''
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         data = {
             'extras': {
                 'client::display': {
@@ -1784,7 +1845,7 @@ class GOTIFY(Notifier):
                 poster_url = pretty_metadata.get_poster_url()
                 data['message'] += '\n\n![]({})'.format(poster_url)
 
-        return self.make_request('{}/message'.format(self.config['host']), headers=headers, json=data)
+        return await self.make_request(client, '{}/message'.format(self.config['host']), headers=headers, json=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'Gotify Host Address',
@@ -1856,7 +1917,7 @@ class GOTIFY(Notifier):
         return config_option
 
 
-class GROUPME(Notifier):
+class GROUPME(_HTTPNotifier):
     """
     GroupMe notifications
     """
@@ -1867,7 +1928,7 @@ class GROUPME(Notifier):
                        'incl_poster': 0
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, run_database, /, subject='', body='', action='', **kwargs):
         data = {'bot_id': self.config['bot_id']}
 
         if self.config['incl_subject']:
@@ -1878,24 +1939,31 @@ class GROUPME(Notifier):
         if self.config['incl_poster'] and kwargs.get('parameters'):
             pretty_metadata = PrettyMetadata(kwargs.get('parameters'))
 
-            image = pretty_metadata.get_image()
+            image = await pretty_metadata.get_image_async(client, run_database)
             if image:
                 headers = {'X-Access-Token': self.config['access_token'],
                            'Content-Type': 'image/png'}
 
-                r = requests.post('https://image.groupme.com/pictures', headers=headers, data=image[1])
+                response, error, _ = await request.request_response2_async(
+                    client, 'https://image.groupme.com/pictures', 'POST', auto_raise=False,
+                    headers=headers, data=image[1], verify=True,
+                )
+                if response is None:
+                    raise ConnectionError(error)
 
-                if r.status_code == 200:
-                    logger.info("Tautulli Notifiers :: {name} poster sent.".format(name=self.NAME))
-                    r_content = r.json()
-                    data['attachments'] = [{'type': 'image',
-                                            'url': r_content['payload']['picture_url']}]
+                if response.status_code == 200:
+                    logger.info("Tautulli Notifiers :: %s poster sent.", self.NAME)
+                    content = await request.decode_response(response.json, http_response=response)
+                    data['attachments'] = [{'type': 'image', 'url': content['payload']['picture_url']}]
                 else:
-                    logger.warn("Tautulli Notifiers :: {name} poster failed: "
-                                "[{r.status_code}] {r.reason}".format(name=self.NAME, r=r))
-                    logger.debug("Tautulli Notifiers :: Request response: {}".format(request.server_message(r, True)))
+                    logger.warning("Tautulli Notifiers :: %s poster failed: [%s] %s",
+                                   self.NAME, response.status_code, response.reason_phrase)
+                    if plexpy.VERBOSE:
+                        details = await request.decode_response(request.server_message, response, True,
+                                                                http_response=response)
+                        logger.debug("Tautulli Notifiers :: Request response: %s", details)
 
-        return self.make_request('https://api.groupme.com/v3/bots/post', json=data)
+        return await self.make_request(client, 'https://api.groupme.com/v3/bots/post', json=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'GroupMe Access Token',
@@ -2009,7 +2077,7 @@ class GROWL(Notifier):
         return config_option
 
 
-class IFTTT(Notifier):
+class IFTTT(_HTTPNotifier):
     """
     IFTTT notifications
     """
@@ -2019,7 +2087,7 @@ class IFTTT(Notifier):
                        'value3': '',
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         event = str(self.config['event']).format(action=action)
 
         data = {'value1': subject,
@@ -2031,8 +2099,8 @@ class IFTTT(Notifier):
 
         headers = {'Content-type': 'application/json'}
 
-        return self.make_request('https://maker.ifttt.com/trigger/{}/with/key/{}'.format(event, self.config['key']),
-                                 headers=headers, json=data)
+        url = 'https://maker.ifttt.com/trigger/{}/with/key/{}'.format(event, self.config['key'])
+        return await self.make_request(client, url, headers=headers, json=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'IFTTT Webhook Key',
@@ -2066,7 +2134,7 @@ class IFTTT(Notifier):
         return config_option
 
 
-class JOIN(Notifier):
+class JOIN(_DeviceHTTPNotifier):
     """
     Join notifications
     """
@@ -2081,7 +2149,7 @@ class JOIN(Notifier):
                        'music_provider': ''
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         data = {'apikey': self.config['api_key'],
                 'deviceNames': ','.join(self.config['device_names']),
                 'text': body}
@@ -2110,51 +2178,39 @@ class JOIN(Notifier):
             if provider_link:
                 data['url'] = provider_link
 
-        r = requests.post('https://joinjoaomgcd.appspot.com/_ah/api/messaging/v1/sendPush', params=data)
+        response, error, details = await request.request_response2_async(
+            client, 'https://joinjoaomgcd.appspot.com/_ah/api/messaging/v1/sendPush', 'POST', params=data,
+        )
+        if response is None or response.status_code != 200:
+            return self._request_result(response, error or "Join did not return HTTP 200.", details)
 
-        if r.status_code == 200:
-            response_data = r.json()
-            if response_data.get('success'):
-                logger.info("Tautulli Notifiers :: {name} notification sent.".format(name=self.NAME))
-                return True
-            else:
-                error_msg = response_data.get('errorMessage')
-                logger.error("Tautulli Notifiers :: {name} notification failed: {msg}".format(name=self.NAME, msg=error_msg))
-                return False
-        else:
-            logger.error("Tautulli Notifiers :: {name} notification failed: [{r.status_code}] {r.reason}".format(name=self.NAME, r=r))
-            logger.debug("Tautulli Notifiers :: Request response: {}".format(request.server_message(r, True)))
-            return False
+        payload = await request.decode_response(response.json, http_response=response)
+        if payload.get('success'):
+            return self._request_result(response, None, None)
+        logger.error("Tautulli Notifiers :: %s notification failed: %s", self.NAME, payload.get('errorMessage'))
+        return False
 
-    def get_devices(self):
-        devices = {d: d for d in self.config['device_names']}
-        devices.update({'': ''})
+    def _configured_devices(self):
+        return {'': '', **{name: name for name in self.config['device_names']}}
 
+    async def get_devices(self, client):
+        devices = self._configured_devices()
         if self.config['api_key']:
-            params = {'apikey': self.config['api_key']}
-
             try:
-                r = requests.get('https://joinjoaomgcd.appspot.com/_ah/api/registration/v1/listDevices', params=params)
-
-                if r.status_code == 200:
-                    response_data = r.json()
-                    if response_data.get('success'):
-                        response_devices = response_data.get('records', [])
-                        devices.update({d['deviceName']: d['deviceName'] for d in response_devices})
-                    else:
-                        error_msg = response_data.get('errorMessage')
-                        logger.error("Tautulli Notifiers :: Unable to retrieve {name} devices list: {msg}".format(name=self.NAME, msg=error_msg))
-
-                else:
-                    logger.error("Tautulli Notifiers :: Unable to retrieve {name} devices list: [{r.status_code}] {r.reason}".format(name=self.NAME, r=r))
-                    logger.debug("Tautulli Notifiers :: Request response: {}".format(request.server_message(r, True)))
-
-            except Exception as e:
-                logger.error("Tautulli Notifiers :: Unable to retrieve {name} devices list: {msg}".format(name=self.NAME, msg=e))
-
+                payload = await self._device_response(
+                    client, 'https://joinjoaomgcd.appspot.com/_ah/api/registration/v1/listDevices',
+                    params={'apikey': self.config['api_key']},
+                )
+                if payload and payload.get('success'):
+                    devices.update({item['deviceName']: item['deviceName'] for item in payload.get('records', [])})
+                elif payload:
+                    logger.error("Tautulli Notifiers :: Unable to retrieve %s devices list: %s",
+                                 self.NAME, payload.get('errorMessage'))
+            except (AttributeError, ValueError, TypeError, KeyError) as error:
+                logger.error("Tautulli Notifiers :: Unable to retrieve %s devices list: %s", self.NAME, error)
         return devices
 
-    def _return_config_options(self):
+    def _return_config_options(self, devices=None):
         config_option = [{'label': 'Join API Key',
                           'value': self.config['api_key'],
                           'name': 'join_api_key',
@@ -2167,7 +2223,7 @@ class JOIN(Notifier):
                           'name': 'join_device_names',
                           'description': 'Select your Join device(s).',
                           'input_type': 'select',
-                          'select_options': self.get_devices()
+                          'select_options': devices if devices is not None else self._configured_devices()
                           },
                          {'label': 'Priority',
                           'value': self.config['priority'],
@@ -2223,7 +2279,7 @@ class JOIN(Notifier):
         return config_option
 
 
-class LUNASEA(Notifier):
+class LUNASEA(_HTTPNotifier):
     """
     LunaSea Notifications
     """
@@ -2233,14 +2289,14 @@ class LUNASEA(Notifier):
                        'incl_subject': 1
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         if self.config['incl_subject']:
             text = subject + '\r\n' + body
         else:
             text = body
 
         if self.config['profile']:
-            auth = HTTPBasicAuth(self.config['profile'], '')
+            auth = (self.config['profile'].encode('latin-1'), b'')
         else:
             auth = None
 
@@ -2264,7 +2320,7 @@ class LUNASEA(Notifier):
             }
         }
 
-        return self.make_request(self.config['hook'], json=payload, auth=auth)
+        return await self.make_request(client, self.config['hook'], json=payload, auth=auth)
 
     def _return_config_options(self):
         config_option = [{'label': 'LunaSea Webhook URL',
@@ -2290,7 +2346,7 @@ class LUNASEA(Notifier):
         return config_option
 
 
-class MICROSOFTTEAMS(Notifier):
+class MICROSOFTTEAMS(_HTTPNotifier):
     """
     Microsoft Teams Notifications
     """
@@ -2306,7 +2362,7 @@ class MICROSOFTTEAMS(Notifier):
                        'music_provider': ''
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         data = {
             'type': 'message'
         }
@@ -2425,7 +2481,7 @@ class MICROSOFTTEAMS(Notifier):
 
         headers = {'Content-type': 'application/json'}
 
-        return self.make_request(self.config['hook'], headers=headers, json=data)
+        return await self.make_request(client, self.config['hook'], headers=headers, json=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'Teams Webhook URL',
@@ -2644,7 +2700,7 @@ class MQTT(Notifier):
         return config_option
 
 
-class NTFY(Notifier):
+class NTFY(_HTTPNotifier):
     """
     ntfy notifications
     """
@@ -2663,7 +2719,7 @@ class NTFY(Notifier):
                        'music_provider': ''
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, run_database, /, subject='', body='', action='', **kwargs):
         method = "POST"
         url = f"{self.config['host']}/{self.config['topic']}"
         params = {}
@@ -2692,7 +2748,7 @@ class NTFY(Notifier):
             # Add optional poster
             if self.config['incl_poster']:
                 method = "PUT"  # Need to use PUT instead of POST to send attachments
-                image_file_name, image_content, image_file_type = pretty_metadata.get_image()
+                image_file_name, image_content, image_file_type = await pretty_metadata.get_image_async(client, run_database)
 
                 if image_file_name and image_content:
                     # Image data will take up "data", message content needs to shift to the "message" query parameter
@@ -2730,7 +2786,7 @@ class NTFY(Notifier):
             if actions:
                 headers['Actions'] = ';'.join(actions)
 
-        return self.make_request(url=url, method=method, headers=headers, params=params, data=data)
+        return await self.make_request(client, url=url, method=method, headers=headers, params=params, data=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'ntfy Host Address',
@@ -2929,11 +2985,7 @@ class OSX(Notifier):
         return config_option
 
 
-class PLEX(Notifier):
-    """
-    Plex Home Theater notifications
-    """
-    NAME = 'Plex Home Theater'
+class _MediaCenterNotifier(_HTTPNotifier):
     _DEFAULT_CONFIG = {'hosts': '',
                        'username': '',
                        'password': '',
@@ -2941,67 +2993,51 @@ class PLEX(Notifier):
                        'image': ''
                        }
 
-    def _sendhttp(self, host, command):
-        url_command = urlencode(command)
-        url = host + '/xbmcCmds/xbmcHttp/?' + url_command
-
-        if self.config['password']:
-            return request.request_content(url, auth=(self.config['username'], self.config['password']))
-        else:
-            return request.request_content(url)
-
-    def _sendjson(self, host, method, params=None):
-        params = params or {}
+    async def _send_json(self, client, host, auth, method, params):
         data = [{'id': 0, 'jsonrpc': '2.0', 'method': method, 'params': params}]
-        headers = {'Content-Type': 'application/json'}
-        url = host + '/jsonrpc'
-
-        if self.config['password']:
-            response = request.request_json(url, method="post", data=json.dumps(data), headers=headers,
-                                            auth=(self.config['username'], self.config['password']))
-        else:
-            response = request.request_json(url, method="post", data=json.dumps(data), headers=headers)
-
+        response = await request.request_json_async(
+            client, host + '/jsonrpc', method='post', json=data, auth=auth,
+        )
         if response:
             return response[0]['result']
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
-        hosts = [x.strip() for x in self.config['hosts'].split(',')]
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
+        hosts = [host.strip() for host in self.config['hosts'].split(',')]
+        seconds = self.config['display_time']
+        display_time = 1000 * seconds if seconds > 0 else 5000
+        image = self.config['image']
+        if not image:
+            image = await to_thread.run_sync(os.path.abspath, "data/interfaces/default/images/logo-circle.png")
 
-        if self.config['display_time'] > 0:
-            display_time = 1000 * self.config['display_time']  # in ms
-        else:
-            display_time = 5000
-
-        if self.config['image']:
-            image = self.config['image']
-        else:
-            image = os.path.join(plexpy.DATA_DIR, os.path.abspath("data/interfaces/default/images/logo-circle.png"))
-
+        auth = (self.config['username'], self.config['password']) if self.config['password'] else None
         for host in hosts:
-            logger.info("Tautulli Notifiers :: Sending notification command to {name} @ {host}".format(name=self.NAME, host=host))
+            logger.info("Tautulli Notifiers :: Sending notification command to %s @ %s", self.NAME, host)
             try:
-                version = self._sendjson(host, 'Application.GetProperties', {'properties': ['version']})['version']['major']
-
-                if version < 12:  # Eden
-                    notification = subject + "," + body + "," + str(display_time)
-                    notifycommand = {'command': 'ExecBuiltIn', 'parameter': 'Notification(' + notification + ')'}
-                    request = self._sendhttp(host, notifycommand)
-
+                properties = await self._send_json(client, host, auth, 'Application.GetProperties',
+                                                   {'properties': ['version']})
+                if properties['version']['major'] < 12:  # Eden
+                    command = {'command': 'ExecBuiltIn', 'parameter': f'Notification({subject},{body},{display_time})'}
+                    result = await request.request_content_async(
+                        client, host + '/xbmcCmds/xbmcHttp/', params=command, auth=auth,
+                    )
                 else:  # Frodo
                     params = {'title': subject, 'message': body, 'displaytime': display_time, 'image': image}
-                    request = self._sendjson(host, 'GUI.ShowNotification', params)
+                    result = await self._send_json(client, host, auth, 'GUI.ShowNotification', params)
 
-                if not request:
-                    raise Exception("no valid response from host")
-                else:
-                    logger.info("Tautulli Notifiers :: {name} notification sent.".format(name=self.NAME))
+                if not result:
+                    raise ValueError("no valid response from host")
+                logger.info("Tautulli Notifiers :: %s notification sent.", self.NAME)
 
-            except Exception as e:
-                logger.exception("Tautulli Notifiers :: {name} notification failed: {e}".format(name=self.NAME, e=e))
+            except Exception as error:
+                logger.exception("Tautulli Notifiers :: %s notification failed: %s", self.NAME, error)
                 return False
 
         return True
+
+
+class PLEX(_MediaCenterNotifier):
+    """Plex Home Theater notifications."""
+    NAME = 'Plex Home Theater'
 
     def _return_config_options(self):
         config_option = [{'label': 'Plex Home Theater Host Address',
@@ -3039,7 +3075,7 @@ class PLEX(Notifier):
         return config_option
 
 
-class PLEXMOBILEAPP(Notifier):
+class PLEXMOBILEAPP(_HTTPNotifier):
     """
     Plex Mobile App Notifications
     """
@@ -3058,7 +3094,7 @@ class PLEXMOBILEAPP(Notifier):
             'newdevice': {'group': 'admin', 'identifier': 'tv.plex.notification.device.new'}
         }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         if action not in self.configurations and not action.startswith('test'):
             logger.error(u"Tautulli Notifiers :: Notification action %s not allowed for %s." % (action, self.NAME))
             return
@@ -3066,7 +3102,9 @@ class PLEXMOBILEAPP(Notifier):
         if action == 'test':
             tests = []
             for configuration in self.configurations:
-                tests.append(self.agent_notify(subject=subject, body=body, action='test_'+configuration))
+                tests.append(await self.agent_notify(
+                    client, _run_database, subject=subject, body=body, action='test_' + configuration,
+                ))
             return all(tests)
 
         configuration_action = action.split('test_')[-1]
@@ -3192,7 +3230,7 @@ class PLEXMOBILEAPP(Notifier):
 
         headers = {'X-Plex-Token': plexpy.CONFIG.PMS_TOKEN}
 
-        return self.make_request(self.NOTIFICATION_URL, headers=headers, json=data)
+        return await self.make_request(client, self.NOTIFICATION_URL, headers=headers, json=data)
 
     def get_users(self):
         user_ids = {u['user_id']: u['friendly_name'] for u in users.Users().get_users() if u['user_id']}
@@ -3221,7 +3259,7 @@ class PLEXMOBILEAPP(Notifier):
         return config_option
 
 
-class PROWL(Notifier):
+class PROWL(_HTTPNotifier):
     """
     Prowl notifications.
     """
@@ -3230,7 +3268,7 @@ class PROWL(Notifier):
                        'priority': 0
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         data = {'apikey': self.config['key'],
                 'application': 'Tautulli',
                 'event': subject,
@@ -3239,7 +3277,7 @@ class PROWL(Notifier):
 
         headers = {'Content-type': 'application/x-www-form-urlencoded'}
 
-        return self.make_request('https://api.prowlapp.com/publicapi/add', headers=headers, data=data)
+        return await self.make_request(client, 'https://api.prowlapp.com/publicapi/add', headers=headers, data=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'Prowl API Key',
@@ -3260,7 +3298,7 @@ class PROWL(Notifier):
         return config_option
 
 
-class PUSHBULLET(Notifier):
+class PUSHBULLET(_DeviceHTTPNotifier):
     """
     Pushbullet notifications
     """
@@ -3272,7 +3310,7 @@ class PUSHBULLET(Notifier):
                        'incl_poster': 0
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, run_database, /, subject='', body='', action='', **kwargs):
         data = {'type': 'note',
                 'body': body}
 
@@ -3293,54 +3331,52 @@ class PUSHBULLET(Notifier):
             # Grab formatted metadata
             pretty_metadata = PrettyMetadata(kwargs['parameters'])
 
-            image = pretty_metadata.get_image()
+            image = await pretty_metadata.get_image_async(client, run_database)
             if image:
                 file_json = {'file_name': image[0], 'file_type': image[2]}
-                files = {'file': image}
+                response, error, details = await request.request_response2_async(
+                    client, 'https://api.pushbullet.com/v2/upload-request', 'POST',
+                    headers=headers, json=file_json,
+                )
+                if response is None or error:
+                    return self._request_result(response, error, details)
 
-                r = requests.post('https://api.pushbullet.com/v2/upload-request', headers=headers, json=file_json)
-
-                file_response = r.json()
+                file_response = await request.decode_response(response.json, http_response=response)
                 upload_url = file_response.pop('upload_url')
-
-                r = requests.post(upload_url, files=files)
-
-                if r.status_code == 204:
+                # The signed upload URL has its own origin and must not receive the API token.
+                response, error, details = await request.request_response2_async(
+                    client, upload_url, 'POST', files={'file': image},
+                )
+                if response is None:
+                    return self._request_result(response, error, details)
+                if response.status_code == 204:
                     data['type'] = 'file'
                     file_response.pop('data', None)
                     data.update(file_response)
                 else:
-                    logger.warn("Tautulli Notifiers :: Unable to upload image to {name}: "
-                                "[{r.status_code}] {r.reason}".format(name=self.NAME, r=r))
-                    logger.debug("Tautulli Notifiers :: Request response: {}".format(request.server_message(r, True)))
+                    logger.warning("Tautulli Notifiers :: Unable to upload image to %s: [%s] %s",
+                                   self.NAME, response.status_code, response.reason_phrase)
+                    if details:
+                        logger.debug("Tautulli Notifiers :: Request response: %s", details)
 
-        return self.make_request('https://api.pushbullet.com/v2/pushes', headers=headers, json=data)
+        return await self.make_request(client, 'https://api.pushbullet.com/v2/pushes', headers=headers, json=data)
 
-    def get_devices(self):
+    async def get_devices(self, client):
         devices = {'': ''}
-
         if self.config['api_key']:
-            headers = {'Content-type': "application/json",
-                       'Access-Token': self.config['api_key']
-                       }
             try:
-                r = requests.get('https://api.pushbullet.com/v2/devices', headers=headers)
-
-                if r.status_code == 200:
-                    response_data = r.json()
-                    pushbullet_devices = response_data.get('devices', [])
-                    devices.update({d['iden']: d['nickname'] for d in pushbullet_devices if d['active']})
-                else:
-                    logger.error("Tautulli Notifiers :: Unable to retrieve {name} devices list: "
-                                 "[{r.status_code}] {r.reason}".format(name=self.NAME, r=r))
-                    logger.debug("Tautulli Notifiers :: Request response: {}".format(request.server_message(r, True)))
-
-            except Exception as e:
-                logger.error("Tautulli Notifiers :: Unable to retrieve {name} devices list: {msg}".format(name=self.NAME, msg=e))
-
+                payload = await self._device_response(
+                    client, 'https://api.pushbullet.com/v2/devices',
+                    headers={'Content-Type': 'application/json', 'Access-Token': self.config['api_key']},
+                )
+                if payload:
+                    devices.update({item['iden']: item['nickname'] for item in payload.get('devices', [])
+                                    if item['active']})
+            except (AttributeError, ValueError, TypeError, KeyError) as error:
+                logger.error("Tautulli Notifiers :: Unable to retrieve %s devices list: %s", self.NAME, error)
         return devices
 
-    def _return_config_options(self):
+    def _return_config_options(self, devices=None):
         config_option = [{'label': 'Pushbullet Access Token',
                           'value': self.config['api_key'],
                           'name': 'pushbullet_api_key',
@@ -3354,7 +3390,7 @@ class PUSHBULLET(Notifier):
                           'description': 'Set your Pushbullet device. If set, will override channel tag. '
                                          'Leave blank to notify on all devices.',
                           'input_type': 'select',
-                          'select_options': self.get_devices()
+                          'select_options': devices if devices is not None else {'': ''}
                           },
                          {'label': 'Channel',
                           'value': self.config['channel_tag'],
@@ -3379,7 +3415,7 @@ class PUSHBULLET(Notifier):
         return config_option
 
 
-class PUSHOVER(Notifier):
+class PUSHOVER(_HTTPNotifier):
     """
     Pushover notifications
     """
@@ -3399,7 +3435,7 @@ class PUSHOVER(Notifier):
                        'music_provider': ''
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, run_database, /, subject='', body='', action='', **kwargs):
         data = {'token': self.config['api_token'],
                 'user': self.config['key'],
                 'message': body,
@@ -3442,7 +3478,7 @@ class PUSHOVER(Notifier):
             # Grab formatted metadata
             pretty_metadata = PrettyMetadata(kwargs['parameters'])
 
-            image = pretty_metadata.get_image()
+            image = await pretty_metadata.get_image_async(client, run_database)
             if image:
                 if len(image[1]) <= 5242880:  # 5MB max attachment size
                     files = {'attachment': image}
@@ -3450,7 +3486,7 @@ class PUSHOVER(Notifier):
                 else:
                     logger.warn("Tautulli Notifiers :: Image size exceeds 5MB limit for {name}.".format(name=self.NAME))
 
-        return self.make_request('https://api.pushover.net/1/messages.json', headers=headers, data=data, files=files)
+        return await self.make_request(client, 'https://api.pushover.net/1/messages.json', headers=headers, data=data, files=files)
 
     def get_sounds(self):
         sounds = [
@@ -3790,8 +3826,9 @@ class SCRIPTS(Notifier):
         script.extend(script_args)
 
         logger.debug("Tautulli Notifiers :: Full script is: %s" % script)
-        logger.debug("Tautulli Notifiers :: Executing script in a new thread.")
-        thread = threading.Thread(target=self.run_script, args=(script, user_id)).start()
+        # The notification worker owns the subprocess until it exits. Returning
+        # immediately would let queued notifications launch unbounded scripts.
+        self.run_script(script, user_id)
 
         return True
 
@@ -3828,7 +3865,7 @@ class SCRIPTS(Notifier):
         return config_option
 
 
-class SLACK(Notifier):
+class SLACK(_HTTPNotifier):
     """
     Slack Notifications
     """
@@ -3848,7 +3885,7 @@ class SLACK(Notifier):
                        'music_provider': ''
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         if self.config['incl_subject']:
             text = subject + '\n' + body
         else:
@@ -3958,7 +3995,7 @@ class SLACK(Notifier):
 
         headers = {'Content-type': 'application/json'}
 
-        return self.make_request(self.config['hook'], headers=headers, json=data)
+        return await self.make_request(client, self.config['hook'], headers=headers, json=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'Slack Webhook URL',
@@ -4056,13 +4093,13 @@ class SLACK(Notifier):
         return config_option
 
 
-class TAUTULLIREMOTEAPP(Notifier):
+class TAUTULLIREMOTEAPP(_HTTPNotifier):
     """
     Tautulli Remote app notifications
     """
     NAME = 'Tautulli Remote App'
     MAX_DATA_BYTES = 3800  # the relay refuses a larger data object; FCM caps the message at 4096 bytes
-    TIMEOUT = 10  # notifications share a small worker pool, so a silent relay must not hold one open
+    TIMEOUT = 10  # limit network inactivity from a silent relay
     _DEFAULT_CONFIG = {'device_id': '',
                        'priority': 3,
                        'notification_type': 0
@@ -4134,7 +4171,7 @@ class TAUTULLIREMOTEAPP(Notifier):
                     % (self.NAME, ' and '.join(trimmed)))
         return True
 
-    def _send_via_relay(self, device, data):
+    async def _send_via_relay(self, client, run_database, device, data):
         url = f"{plexpy.CONFIG.REMOTE_APP_PUSH_URL.rstrip('/')}/v1/notify"
         device_label = self._device_label(device)
 
@@ -4145,9 +4182,10 @@ class TAUTULLIREMOTEAPP(Notifier):
         logger.info("Tautulli Notifiers :: Sending %s notification...", self.NAME)
         # A 307 or 308 would re-post the push token to wherever Location points. The relay
         # is verified regardless of VERIFY_SSL_CERT, which is for the user's own server.
-        response, err_msg, _ = request.request_response2(url, 'POST', auto_raise=False, json=payload,
-                                                        timeout=self.TIMEOUT,
-                                                        allow_redirects=False, verify=True)
+        response, err_msg, _ = await request.request_response2_async(
+            client, url, 'POST', auto_raise=False, json=payload,
+            timeout=self.TIMEOUT, allow_redirects=False, verify=True,
+        )
 
         if response is None:
             logger.error("Tautulli Notifiers :: %s notification to device %s failed.", self.NAME, device_label)
@@ -4159,14 +4197,14 @@ class TAUTULLIREMOTEAPP(Notifier):
             logger.info("Tautulli Notifiers :: %s notification sent to device %s.", self.NAME, device_label)
             # Delivery proves the token is live, so a device whose validation was
             # refused or interrupted heals itself here.
-            mobile_app.set_official_from_delivery(device, 1)
+            await run_database(mobile_app.set_official_from_delivery, device, 1)
             return True
 
         elif response.status_code == 410:
             # Clearing the flag only drops the device from the notifier config list,
             # not from an agent already saved against it, so report this once.
             was_official = device['official'] == 1
-            mobile_app.set_official_from_delivery(device, 0)
+            await run_database(mobile_app.set_official_from_delivery, device, 0)
             log_dead_token = logger.error if was_official else logger.debug
             log_dead_token("Tautulli Notifiers :: %s notification to device %s failed: the push token is "
                            "no longer valid. Open Tautulli Remote on the device to register it again.", self.NAME, device_label)
@@ -4175,7 +4213,8 @@ class TAUTULLIREMOTEAPP(Notifier):
             # Only the daily fair use cap carries rate limit details, and unlike a
             # burst refusal it will not clear until it resets.
             try:
-                rate_limits = response.json().get('rateLimits') or {}
+                details = await request.decode_response(response.json, http_response=response)
+                rate_limits = details.get('rateLimits') or {} if isinstance(details, dict) else {}
             except ValueError:
                 rate_limits = {}
 
@@ -4198,9 +4237,10 @@ class TAUTULLIREMOTEAPP(Notifier):
 
         return False
 
-    def agent_notify(self, subject='', body='', action='', notification_id=None, **kwargs):
+    async def agent_notify(self, client, run_database, /, subject='', body='', action='',
+                           notification_id=None, **kwargs):
         # Check mobile device is still registered
-        device = mobile_app.get_mobile_devices(device_id=self.config['device_id'])
+        device = await run_database(mobile_app.get_mobile_devices, device_id=self.config['device_id'])
         if not device:
             logger.error("Tautulli Notifiers :: Unable to send Tautulli Remote app notification: device not registered.")
             return
@@ -4228,7 +4268,15 @@ class TAUTULLIREMOTEAPP(Notifier):
                          "Re-register the device in Tautulli Remote.", self.NAME, device_label)
             return False
 
-        pretty_metadata = PrettyMetadata(kwargs.get('parameters'))
+        data = await to_thread.run_sync(
+            self._relay_envelope, device, subject, body, action, notification_id, kwargs.get('parameters'),
+        )
+        if data is not None:
+            return await self._send_via_relay(client, run_database, device, data)
+        return False
+
+    def _relay_envelope(self, device, subject, body, action, notification_id, parameters):
+        pretty_metadata = PrettyMetadata(parameters)
 
         plaintext_data = {'notification_id': notification_id,
                           'subject': subject,
@@ -4243,7 +4291,7 @@ class TAUTULLIREMOTEAPP(Notifier):
                           'poster_thumb': pretty_metadata.parameters.get('poster_thumb', '')}
 
         if not self._trim_to_relay_limit(plaintext_data):
-            return False
+            return
 
         #logger.debug("Plaintext data: {}".format(plaintext_data))
 
@@ -4285,7 +4333,7 @@ class TAUTULLIREMOTEAPP(Notifier):
 
         #logger.debug("Notification data: {}".format(data))
 
-        return self._send_via_relay(device, data)
+        return data
 
     def get_devices(self):
         db = database.MonitorDatabase()
@@ -4402,7 +4450,7 @@ class TAUTULLIREMOTEAPP(Notifier):
         return config_option
 
 
-class TELEGRAM(Notifier):
+class TELEGRAM(_HTTPNotifier):
     """
     Telegram notifications
     """
@@ -4416,7 +4464,8 @@ class TELEGRAM(Notifier):
                        'incl_poster': 0
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, run_database, /, subject='', body='', action='', **kwargs):
+        url = 'https://api.telegram.org/bot{}'.format(self.config['bot_token'])
         chat_id, *message_thread_id = self.config['chat_id'].split('/')
         data = {'chat_id': chat_id}
         if message_thread_id:
@@ -4434,19 +4483,18 @@ class TELEGRAM(Notifier):
             # Grab formatted metadata
             pretty_metadata = PrettyMetadata(kwargs['parameters'])
 
-            image = pretty_metadata.get_image()
+            image = await pretty_metadata.get_image_async(client, run_database)
             if image:
                 files = {'photo': image}
 
                 if len(text) > 1024:
-                    data['disable_notification'] = True
+                    data['disable_notification'] = 'True'
                 else:
                     data['caption'] = text.encode('utf-8')
                     if self.config['silent_notification']:
-                        data['disable_notification'] = True
+                        data['disable_notification'] = 'True'
 
-                photo_result = self.make_request('https://api.telegram.org/bot{}/sendPhoto'.format(self.config['bot_token']),
-                                                 data=data, files=files)
+                photo_result = await self.make_request(client, url + '/sendPhoto', data=data, files=files)
 
                 if 'caption' in data:
                     return photo_result
@@ -4463,8 +4511,7 @@ class TELEGRAM(Notifier):
 
         headers = {'Content-type': 'application/x-www-form-urlencoded'}
 
-        return self.make_request('https://api.telegram.org/bot{}/sendMessage'.format(self.config['bot_token']),
-                                 headers=headers, data=data)
+        return await self.make_request(client, url + '/sendMessage', headers=headers, data=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'Telegram Bot Token',
@@ -4618,7 +4665,7 @@ class TWITTER(Notifier):
         return config_option
 
 
-class WEBHOOK(Notifier):
+class WEBHOOK(_HTTPNotifier):
     """
     Webhook notifications
     """
@@ -4627,7 +4674,7 @@ class WEBHOOK(Notifier):
                        'method': 'POST'
                        }
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         subject = kwargs.get('headers', subject)
         if subject:
             try:
@@ -4656,7 +4703,7 @@ class WEBHOOK(Notifier):
         else:
             data = {'data': webhook_body}
 
-        return self.make_request(self.config['hook'], method=self.config['method'], headers=headers, **data)
+        return await self.make_request(client, self.config['hook'], method=self.config['method'], headers=headers, **data)
 
     def _return_config_options(self):
         config_option = [{'label': 'Webhook URL',
@@ -4681,79 +4728,9 @@ class WEBHOOK(Notifier):
         return config_option
 
 
-class XBMC(Notifier):
-    """
-    Kodi notifications
-    """
+class XBMC(_MediaCenterNotifier):
+    """Kodi notifications."""
     NAME = 'Kodi'
-    _DEFAULT_CONFIG = {'hosts': '',
-                       'username': '',
-                       'password': '',
-                       'display_time': 5,
-                       'image': ''
-                       }
-
-    def _sendhttp(self, host, command):
-        url_command = urlencode(command)
-        url = host + '/xbmcCmds/xbmcHttp/?' + url_command
-
-        if self.config['password']:
-            return request.request_content(url, auth=(self.config['username'], self.config['password']))
-        else:
-            return request.request_content(url)
-
-    def _sendjson(self, host, method, params=None):
-        params = params or {}
-        data = [{'id': 0, 'jsonrpc': '2.0', 'method': method, 'params': params}]
-        headers = {'Content-Type': 'application/json'}
-        url = host + '/jsonrpc'
-
-        if self.config['password']:
-            response = request.request_json(url, method="post", data=json.dumps(data), headers=headers,
-                                            auth=(self.config['username'], self.config['password']))
-        else:
-            response = request.request_json(url, method="post", data=json.dumps(data), headers=headers)
-
-        if response:
-            return response[0]['result']
-
-    def agent_notify(self, subject='', body='', action='', **kwargs):
-        hosts = [x.strip() for x in self.config['hosts'].split(',')]
-
-        if self.config['display_time'] > 0:
-            display_time = 1000 * self.config['display_time']  # in ms
-        else:
-            display_time = 5000
-
-        if self.config['image']:
-            image = self.config['image']
-        else:
-            image = os.path.join(plexpy.DATA_DIR, os.path.abspath("data/interfaces/default/images/logo-circle.png"))
-
-        for host in hosts:
-            logger.info("Tautulli Notifiers :: Sending notification command to XMBC @ " + host)
-            try:
-                version = self._sendjson(host, 'Application.GetProperties', {'properties': ['version']})['version']['major']
-
-                if version < 12:  # Eden
-                    notification = subject + "," + body + "," + str(display_time)
-                    notifycommand = {'command': 'ExecBuiltIn', 'parameter': 'Notification(' + notification + ')'}
-                    request = self._sendhttp(host, notifycommand)
-
-                else:  # Frodo
-                    params = {'title': subject, 'message': body, 'displaytime': display_time, 'image': image}
-                    request = self._sendjson(host, 'GUI.ShowNotification', params)
-
-                if not request:
-                    raise Exception("no valid response from host")
-                else:
-                    logger.info("Tautulli Notifiers :: {name} notification sent.".format(name=self.NAME))
-
-            except Exception as e:
-                logger.exception("Tautulli Notifiers :: {name} notification failed: {e}".format(name=self.NAME, e=e))
-                return False
-
-        return True
 
     def _return_config_options(self):
         config_option = [{'label': 'Kodi Host Address',
@@ -4791,7 +4768,7 @@ class XBMC(Notifier):
         return config_option
 
 
-class ZAPIER(Notifier):
+class ZAPIER(_HTTPNotifier):
     """
     Zapier notifications
     """
@@ -4802,7 +4779,7 @@ class ZAPIER(Notifier):
                        'music_provider': ''
                        }
 
-    def _test_hook(self):
+    async def _test_hook(self, client):
         _test_data = {'subject': 'Subject',
                       'body': 'Body',
                       'action': 'Action',
@@ -4811,9 +4788,9 @@ class ZAPIER(Notifier):
                       'provider_link': 'http://www.imdb.com',
                       'plex_url': 'https://app.plex.tv/desktop'}
 
-        return self.agent_notify(_test_data=_test_data)
+        return await self.agent_notify(client, None, _test_data=_test_data)
 
-    def agent_notify(self, subject='', body='', action='', **kwargs):
+    async def agent_notify(self, client, _run_database, /, subject='', body='', action='', **kwargs):
         data = {'subject': subject,
                 'body': body,
                 'action': action}
@@ -4846,7 +4823,7 @@ class ZAPIER(Notifier):
 
         headers = {'Content-type': 'application/json'}
 
-        return self.make_request(self.config['hook'], headers=headers, json=data)
+        return await self.make_request(client, self.config['hook'], headers=headers, json=data)
 
     def _return_config_options(self):
         config_option = [{'label': 'Zapier Webhook URL',

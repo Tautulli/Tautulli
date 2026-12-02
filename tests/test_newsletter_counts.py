@@ -4,11 +4,12 @@ build_params counts movies, shows, seasons, episodes, artists, albums,
 tracks and other videos. get_agent_class picks the agent class by id.
 """
 
+import asyncio
 import json
 
 import pytest
 
-from plexpy import helpers, newsletter_handler, newsletters
+from plexpy import database, helpers, newsletter_handler, newsletters
 
 
 @pytest.fixture
@@ -48,8 +49,16 @@ def test_empty_result_has_no_data_after_build_params(agent, monkeypatch):
     # A library with no new items. retrieve_data builds the real result.
     monkeypatch.setattr(agent, "_get_sections", lambda: [
         {"section_id": 1, "section_name": "Films", "section_type": "movie", "agent": "tv.plex.agents.movie"}])
-    monkeypatch.setattr(agent, "_get_recently_added", lambda media_type: [])
-    agent.retrieve_data()
+    monkeypatch.setattr(agent, "_get_recently_added", _empty_recent_items)
+
+    async def collect():
+        work = database.DatabaseWork()
+        try:
+            await agent.retrieve_data(None, None, work.run, None, None)
+        finally:
+            await work.aclose()
+
+    asyncio.run(collect())
 
     params = agent.build_params()
 
@@ -75,6 +84,10 @@ def test_get_agent_class_picks_class_by_id(app_db, agent_id, expected):
         assert result.email_config["from_name"] == "Sender"
 
 
+async def _empty_recent_items(*args):
+    return []
+
+
 def test_notify_formats_the_subject_before_it_logs(app_db, app_config, tmp_path, monkeypatch):
     app_config.HTTP_HOST = "127.0.0.1"
     app_config.NEWSLETTER_DIR = str(tmp_path / "newsletters")
@@ -82,14 +95,30 @@ def test_notify_formats_the_subject_before_it_logs(app_db, app_config, tmp_path,
     app_db.action("UPDATE newsletters SET subject = ? WHERE id = ?", ["Weekly {movie_count}", newsletter_id])
     monkeypatch.setattr(newsletters.RecentlyAdded, "_get_sections", lambda self: [
         {"section_id": 1, "section_name": "Films", "section_type": "movie", "agent": "tv.plex.agents.movie"}])
-    monkeypatch.setattr(newsletters.RecentlyAdded, "_get_recently_added", lambda self, media_type: [])
-    monkeypatch.setattr(newsletters.RecentlyAdded, "send", lambda self: True)
+    async def send(*args):
+        return True
+
+    monkeypatch.setattr(newsletters.RecentlyAdded, "_get_recently_added", _empty_recent_items)
+    monkeypatch.setattr(newsletters.RecentlyAdded, "send", send)
     config = newsletters.get_newsletter_config(newsletter_id)["config"]
     config["incl_libraries"] = ["1"]
     app_db.action("UPDATE newsletters SET newsletter_config = ? WHERE id = ?",
                   [json.dumps(config), newsletter_id])
 
-    assert newsletter_handler.notify(newsletter_id=newsletter_id, notify_action="test") is True
+    async def deliver():
+        work = database.DatabaseWork()
+
+        async def run_local(operation, /, *args, **kwargs):
+            return await asyncio.to_thread(operation, *args, **kwargs)
+
+        try:
+            return await newsletter_handler.notify(
+                None, None, work.run, run_local, run_local, newsletter_id=newsletter_id, notify_action="test"
+            )
+        finally:
+            await work.aclose()
+
+    assert asyncio.run(deliver()) is True
 
     row = app_db.select_single("SELECT subject_text, success FROM newsletter_log")
     assert row == {"subject_text": "Weekly 0", "success": 1}

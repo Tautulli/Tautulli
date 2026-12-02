@@ -98,6 +98,16 @@ class AwaitableOrContextManagerWrapper(Generic[SupportsAsyncCloseType]):
         return None
 
 
+async def run_shielded(func: Callable[[], Awaitable[None]]) -> None:
+    """Wait for resource acquisition or cleanup even during task cancellation."""
+    async def run() -> None:
+        with anyio.CancelScope(shield=True):
+            await func()
+
+    async with create_collapsing_task_group() as group:
+        group.start_soon(run)
+
+
 @asynccontextmanager
 async def create_collapsing_task_group() -> AsyncGenerator[anyio.abc.TaskGroup, None]:
     try:

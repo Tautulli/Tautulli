@@ -6,6 +6,7 @@ import pytest
 
 from plexpy import webstate
 from plexpy import logger
+from tests.web_helpers import run_web
 
 PLEX_DIRECT_URL = "https://{}.0123456789abcdef0123456789abcdef.plex.direct:32400"
 
@@ -70,7 +71,10 @@ def test_failed_login_lines_send_the_keep_ip_mark(
     app_config.LOG_BLACKLIST = log_blacklist
     app_config.LOG_LOGIN_IP = log_login_ip
     monkeypatch.setattr(webstate.request.remote, "ip", "8.8.8.8", raising=False)
-    monkeypatch.setattr(webauth, "check_credentials", lambda **kwargs: (False, None, None))
+    async def rejected(**kwargs):
+        return False, None, None
+
+    monkeypatch.setattr(webauth, "check_credentials", rejected)
     monkeypatch.setattr(webauth.AuthController, "on_login", lambda self, **kwargs: None)
     controller = webauth.AuthController()
     calls = [
@@ -82,9 +86,9 @@ def test_failed_login_lines_send_the_keep_ip_mark(
     with caplog.at_level("DEBUG", logger="tautulli"):
         monkeypatch.setattr(webauth, "check_rate_limit", lambda ip: None)
         for kwargs in calls:
-            controller.signin(**kwargs)
+            run_web(controller.signin(**kwargs))
         monkeypatch.setattr(webauth, "check_rate_limit", lambda ip: 30)
-        controller.signin(username="bob", password="x")
+        run_web(controller.signin(username="bob", password="x"))
 
     assert len(caplog.records) == 4
     assert [r.keep_ip for r in caplog.records] == expected_keep_ips
@@ -98,6 +102,6 @@ def test_failed_login_line_masks_the_ip_by_default(monkeypatch, caplog, app_conf
     monkeypatch.setattr(webauth, "check_rate_limit", lambda ip: 30)
 
     with caplog.at_level("DEBUG", logger="tautulli"):
-        webauth.AuthController().signin(username="bob", password="x")
+        run_web(webauth.AuthController().signin(username="bob", password="x"))
 
     assert [r.keep_ip for r in caplog.records] == [False]

@@ -69,23 +69,30 @@ def test_image_proxy_with_return_hash_off_serves_the_image(api, monkeypatch, ret
     assert api(cmd="pms_image_proxy", img="/library/metadata/5/thumb", return_hash=return_hash) == (200, b"image")
 
 
-def test_image_proxy_with_return_hash_on_answers_the_hash(api):
-    status, out = api(cmd="pms_image_proxy", img="/library/metadata/5/thumb", return_hash="true")
+def test_image_proxy_with_return_hash_stores_image_parameters(api, app_db):
+    status, out = api(cmd="pms_image_proxy", img="/library/metadata/5/thumb", return_hash="true",
+                      background="204060")
 
     assert status == 200
-    assert json.loads(out)["response"]["data"]["img_hash"]
+    image_hash = json.loads(out)["response"]["data"]["img_hash"]
+    assert app_db.select_single("SELECT background FROM image_hash_lookup WHERE img_hash = ?", [image_hash]) == {
+        "background": "204060"
+    }
 
 
 def test_get_server_id_returns_the_server_url(api, monkeypatch):
     servers = [{"ip": "1.2.3.4", "port": "32400", "clientIdentifier": "abc"}]
     requests = []
 
-    def get_server_resources(**kwargs):
+    async def get_server_resources(client, **kwargs):
         requests.append(kwargs)
         return {"pms_url": "https://1.2.3.4:32400"}
 
-    monkeypatch.setattr(plextv.PlexTV, "discover", lambda self: servers)
-    monkeypatch.setattr(plextv, "get_server_resources", get_server_resources)
+    async def discover(self, client):
+        return servers
+
+    monkeypatch.setattr(plextv.PlexTV, "discover", discover)
+    monkeypatch.setattr(plextv, "get_server_resources_async", get_server_resources)
 
     status, out = api(cmd="get_server_id", hostname="1.2.3.4", port="32400", ssl="1", manual="0", get_url=1)
 
@@ -98,10 +105,18 @@ def test_get_server_id_returns_the_server_url(api, monkeypatch):
 
 @pytest.mark.parametrize("manual, scheme", [("true", "https"), ("1", "https"), ("false", "http"), ("0", "http")])
 def test_get_server_id_reads_manual_as_a_bool(api, monkeypatch, manual, scheme):
-    monkeypatch.setattr(plextv.PlexTV, "discover", lambda self: [{"ip": "1.2.3.4", "port": "32400",
-                                                                  "clientIdentifier": "abc"}])
-    monkeypatch.setattr(plextv.PlexTV, "get_server_connections", lambda self, **kwargs: None)
-    monkeypatch.setattr(plextv.PlexTV, "get_plexpass_status", lambda self: False)
+    async def discover(self, client):
+        return [{"ip": "1.2.3.4", "port": "32400", "clientIdentifier": "abc"}]
+
+    async def get_server_connections(self, client, **kwargs):
+        return {}
+
+    async def get_plexpass_status(self, client):
+        return False
+
+    monkeypatch.setattr(plextv.PlexTV, "discover", discover)
+    monkeypatch.setattr(plextv.PlexTV, "get_server_connections_async", get_server_connections)
+    monkeypatch.setattr(plextv.PlexTV, "get_plexpass_status_async", get_plexpass_status)
 
     status, out = api(cmd="get_server_id", hostname="1.2.3.4", port="32400", ssl="1", manual=manual, get_url=1)
 

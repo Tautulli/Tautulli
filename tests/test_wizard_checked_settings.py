@@ -15,20 +15,12 @@ UNSHOWN_KEYS = sorted(set(config.CHECKED_SETTINGS) - WIZARD_KEYS)
 
 @pytest.fixture
 def web(app_config, monkeypatch):
-    class Quiet:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def start(self):
-            pass
-
     monkeypatch.setattr(logger, "initLogger", lambda **kw: None)
     monkeypatch.setattr(plexpy, "run_analytics", lambda **kw: None)
     monkeypatch.setattr(plexpy, "initialize_scheduler", lambda: None)
     monkeypatch.setattr(webstart, "restart", lambda: None)
     monkeypatch.setattr(activity_pinger, "connect_server", lambda **kw: None)
     monkeypatch.setattr(plextv, "get_server_resources", lambda **kw: None)
-    monkeypatch.setattr(webserve.threading, "Thread", Quiet)
     return webserve.WebInterface()
 
 

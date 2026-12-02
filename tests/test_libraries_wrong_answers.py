@@ -31,8 +31,10 @@ def test_media_info_answers_empty_for_an_unknown_section_id(app_db, app_config, 
     app_db.action("INSERT INTO library_sections (server_id, section_id, section_name, section_type) "
                   "VALUES ('server', 1, 'Shows', 'show')")
     monkeypatch.setattr(libraries, "refresh_libraries", lambda: None)
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_library_children_details",
-                        lambda self, **kwargs: {"library_count": 1, "children_list": [CHILD]})
+    async def children(self, client, filesystem, database, **kwargs):
+        return {"library_count": 1, "children_list": [CHILD]}
+
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_library_children_details_async", children)
 
     out = run_api(API2(), apikey=app_config.API_KEY, cmd="get_library_media_info", **params)
 

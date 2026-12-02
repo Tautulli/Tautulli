@@ -12,6 +12,7 @@ import json
 
 import plexpy.libraries
 from plexpy import webserve
+from tests.web_helpers import run_web
 
 PAYLOAD = "MOVIE <img src=x onerror=\"fetch('/xss-tautulli02')\">"
 
@@ -51,15 +52,15 @@ def test_media_info_rows_are_escaped(monkeypatch):
         "rating_key": "1219",
     }
 
-    def fake_media_info(self, **kwargs):
+    async def fake_media_info(self, client, filesystem, database_work, **kwargs):
         return {"recordsTotal": 1, "recordsFiltered": 1,
                 "data": [row], "draw": 1}
 
     monkeypatch.setattr(plexpy.libraries.Libraries,
                         "get_datatables_media_info", fake_media_info)
 
-    result = webserve.WebInterface().get_library_media_info(
-        section_id="1", json_data=_json_data())
+    result = run_web(webserve.WebInterface().get_library_media_info(
+        section_id="1", json_data=_json_data()))
 
     data = result["data"][0]
     assert data["title"] == PAYLOAD.replace("<", "&lt;").replace(">", "&gt;")

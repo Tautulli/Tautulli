@@ -2776,7 +2776,22 @@ class AsyncIOBackend(AsyncBackend):
                     worker_scope = scope._parent_scope
 
                 worker.queue.put_nowait((context, func, args, future, worker_scope))
-                return await future
+                if abandon_on_cancel:
+                    return await future
+
+                # Raw asyncio Task.cancel() bypasses the AnyIO shield. Keep
+                # the limiter slot until the submitted worker actually ends.
+                try:
+                    return await asyncio.shield(future)
+                except CancelledError:
+                    while not future.done():
+                        try:
+                            await asyncio.wait((future,))
+                        except CancelledError:
+                            continue
+                    if not future.cancelled():
+                        future.exception()
+                    raise
 
     @classmethod
     def check_cancelled(cls) -> None:

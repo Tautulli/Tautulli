@@ -17,11 +17,15 @@
 
 import collections
 from collections.abc import Mapping
+from contextlib import suppress
+from functools import partial
 from http.cookiejar import DefaultCookiePolicy
 import ssl
 from urllib.parse import urlencode
 from xml.dom import minidom
 
+from anyio import CapacityLimiter, to_thread
+from anyio.lowlevel import RunVar
 from bs4 import BeautifulSoup
 import httpx
 import requests
@@ -30,6 +34,7 @@ from requests.packages import urllib3
 import plexpy
 from plexpy import lock
 from plexpy import logger
+from plexpy.executor import WorkAdmission, WorkerBusy
 
 
 # Dictionary with last request times, for rate limiting.
@@ -47,6 +52,27 @@ _session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
 # Default (connect, read) timeout so a hung remote endpoint cannot block
 # a worker thread forever; callers may override via kwargs
 DEFAULT_TIMEOUT = (10, 60)
+_RESPONSE_WORKERS = 8
+_RESPONSE_PENDING = 24
+_DECODE_BODY_BUDGET = 64 * 1024 * 1024
+_response_workers = RunVar('http_response_workers')
+
+
+async def decode_response(decode, /, *args, body_size=0, http_response=None, **kwargs):
+    # Keep upstream decoding independent of filesystem and rendering work.
+    # Interactive and background loops own separate worker budgets.
+    workers = _response_workers.get(None)
+    if workers is None:
+        workers = (CapacityLimiter(_RESPONSE_WORKERS), WorkAdmission(_RESPONSE_WORKERS + _RESPONSE_PENDING),
+                   WorkAdmission(_DECODE_BODY_BUDGET))
+        _response_workers.set(workers)
+    limiter, admission, body_budget = workers
+    # Each waiting decode can hold an entire HTTP body after the connection
+    # has been returned to its pool, including redirects and auth challenges.
+    if http_response is not None:
+        body_size += len(http_response.content) + sum(len(previous.content) for previous in http_response.history)
+    with admission.admit(), body_budget.admit(max(1, body_size)):
+        return await to_thread.run_sync(partial(decode, *args, **kwargs), limiter=limiter)
 
 
 def request_response(url, method="get", auto_raise=True,
@@ -263,7 +289,7 @@ async def request_response2_async(client, url, method="get", auto_raise=True,
         # HTTPX converts bytes and booleans in form fields differently. Encode
         # the fields before handing them over so integrations retain their wire format.
         if not isinstance(data, (bytes, str)):
-            headers = httpx.Headers(kwargs.pop('headers', None))
+            headers = requests.structures.CaseInsensitiveDict(kwargs.pop('headers', None))
             headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
             kwargs['headers'] = headers
         kwargs['content'] = _encode_parameters(data)
@@ -297,7 +323,10 @@ async def request_response2_async(client, url, method="get", auto_raise=True,
         whitelist_status_code = (whitelist_status_code,)
     if auto_raise and response.is_error and response.status_code not in (whitelist_status_code or ()):
         message = _response_error(response.status_code, response.reason_phrase)
-        details = server_message(response, return_msg=True) if plexpy.VERBOSE else None
+        details = None
+        if plexpy.VERBOSE:
+            with suppress(WorkerBusy):
+                details = await decode_response(server_message, response, return_msg=True, http_response=response)
         return response, message, details
     return response, None, None
 
@@ -315,7 +344,8 @@ async def _request_response_async(client, url, **kwargs):
 async def request_json_async(client, url, *, validator=None, **kwargs):
     """Send an asynchronous request and decode a successful JSON response."""
     response = await _request_response_async(client, url, **kwargs)
-    return _response_json(response, validator)
+    if response is not None:
+        return await decode_response(_response_json, response, validator, http_response=response)
 
 
 async def request_content_async(client, url, **kwargs):

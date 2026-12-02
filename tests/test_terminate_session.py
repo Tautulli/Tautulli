@@ -20,7 +20,7 @@ LIVE = [{"session_key": "1", "session_id": "stream-A"},
 
 
 class Ok:
-    ok = True
+    status_code = 200
 
 
 @pytest.fixture
@@ -31,11 +31,19 @@ def terminate(app_db, app_config, monkeypatch):
     app_db.action("INSERT INTO sessions (session_key, session_id, rating_key) "
                   "VALUES (1, 'stream-A', 10), (2, 'stream-B', 20), (3, 'old-C', 30), (4, '', 40)")
     ended = []
-    monkeypatch.setattr(plextv.PlexTV, "get_plexpass_status", lambda self: True)
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_current_activity", lambda self, session_key=None: {
-        "sessions": [s for s in LIVE if s["session_key"] == str(session_key)]})
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_sessions_terminate",
-                        lambda self, session_id="", reason="": ended.append(session_id) or Ok())
+    async def plexpass(self, client):
+        return True
+
+    async def live(self, client, filesystem, database, session_key=None):
+        return {"sessions": [s for s in LIVE if s["session_key"] == str(session_key)]}
+
+    async def end(self, client, session_id="", reason=""):
+        ended.append(session_id)
+        return Ok()
+
+    monkeypatch.setattr(plextv.PlexTV, "get_plexpass_status_async", plexpass)
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_current_activity_async", live)
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_sessions_terminate_async", end)
 
     def run(**kwargs):
         out = json.loads(run_api(API2(), apikey=app_config.API_KEY, cmd="terminate_session", **kwargs))
@@ -68,8 +76,10 @@ def test_live_pair_ends_the_stream(terminate, kwargs, stream):
 
 
 def test_unreachable_plex_refuses_the_pair(terminate, monkeypatch):
-    # get_current_activity answers [] when it cannot read /status/sessions.
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_current_activity", lambda self, session_key=None: [])
+    async def unreachable(self, client, filesystem, database, session_key=None):
+        return []
+
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_current_activity_async", unreachable)
     message = "Failed to terminate session: Invalid session_key (1) or session_id (stream-A)."
 
     assert terminate(session_key="1", session_id="stream-A") == ("error", message, [])
@@ -77,8 +87,10 @@ def test_unreachable_plex_refuses_the_pair(terminate, monkeypatch):
 
 def test_unknown_key_makes_no_live_lookup(terminate, monkeypatch):
     lookups = []
-    monkeypatch.setattr(pmsconnect.PmsConnect, "get_current_activity",
-                        lambda self, session_key=None: lookups.append(session_key))
+    async def lookup(self, client, filesystem, database, session_key=None):
+        lookups.append(session_key)
+
+    monkeypatch.setattr(pmsconnect.PmsConnect, "get_current_activity_async", lookup)
 
     assert terminate(session_key="9", session_id="stream-A")[0] == "error"
     assert lookups == []

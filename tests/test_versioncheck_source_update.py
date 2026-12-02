@@ -2,10 +2,12 @@ import io
 import os
 import tarfile
 
+import httpx
 import pytest
 
 import plexpy
 from plexpy import versioncheck
+from tests.test_async_requests import upstream as upstream
 
 
 def make_tar(members):
@@ -33,15 +35,18 @@ def make_tar(members):
 
 
 @pytest.fixture
-def src(monkeypatch, tmp_path):
-    """Source install rooted in tmp_path. request_content returns src.data."""
+def src(monkeypatch, tmp_path, upstream):
+    """Source install with its archive served by a fake GitHub transport."""
     class Config:
         GIT_BRANCH = 'nightly'
         GIT_USER = 'Tautulli'
         GIT_REPO = 'Tautulli'
+        VERIFY_SSL_CERT = True
 
     class Src:
         data = b''
+        disconnect = False
+        redirect = False
         urls = []
         prog = tmp_path / 'prog'
         data_dir = tmp_path / 'data'
@@ -52,16 +57,20 @@ def src(monkeypatch, tmp_path):
     s.data_dir.mkdir()
     s.outside.mkdir()
 
-    def fake_request(url, *args, **kwargs):
-        s.urls.append(url)
-        return s.data
+    async def fake_request(outbound):
+        s.urls.append(str(outbound.url))
+        if s.redirect and outbound.url.host == 'github.com':
+            return httpx.Response(302, headers={'Location': 'https://codeload.github.com/Tautulli/Tautulli/tar.gz/nightly'})
+        if s.disconnect:
+            raise httpx.RemoteProtocolError('Connection closed before the download finished')
+        return httpx.Response(200, content=s.data)
 
     monkeypatch.setattr(plexpy, 'CONFIG', Config(), raising=False)
     monkeypatch.setattr(plexpy, 'INSTALL_TYPE', 'source', raising=False)
     monkeypatch.setattr(plexpy, 'PROG_DIR', str(s.prog), raising=False)
     monkeypatch.setattr(plexpy, 'DATA_DIR', str(s.data_dir), raising=False)
     monkeypatch.setattr(plexpy, 'LATEST_VERSION', 'abc', raising=False)
-    monkeypatch.setattr(versioncheck.request, 'request_content', fake_request)
+    upstream(fake_request)
     monkeypatch.setattr(versioncheck, 'clean_pyc', lambda: None)
     s.urls = []
     return s
@@ -160,31 +169,26 @@ def test_truncated_gzip_does_not_crash(src, caplog):
     assert 'Invalid update archive' in caplog.text
 
 
-def test_oserror_on_open_does_not_crash(src, caplog, monkeypatch):
-    data = make_tar([('top/a.txt', 'file', 'x')])  # build before patching
+def test_cannot_open_staging_file_leaves_install_intact(src, caplog, monkeypatch):
+    data = make_tar([('top/a.txt', 'file', 'x')])
 
     def boom(*a, **k):
         raise PermissionError('denied')
 
-    monkeypatch.setattr(versioncheck.tarfile, 'open', boom)
+    monkeypatch.setattr(versioncheck, 'TemporaryFile', boom)
     run_update(src, data)
     assert downloads(src) == []
+    assert not (src.prog / 'a.txt').exists()
     assert 'Invalid update archive' in caplog.text
 
 
-def test_stale_update_dir_does_not_block_update(src, monkeypatch, tmp_path):
-    cwd = tmp_path / 'cwd'
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
-    removed = []
-    real_remove = os.remove
-    monkeypatch.setattr(os, 'remove', lambda p: (removed.append(p), real_remove(p)))
+def test_stale_update_dir_does_not_block_update(src):
     (src.data_dir / 'update' / 'stale').mkdir(parents=True)
     run_update(src, make_tar([('top/new.txt', 'file', 'fresh')]))
     assert (src.prog / 'new.txt').read_text() == 'fresh'
+    assert (src.prog / 'version.txt').read_text() == 'abc'
     assert not (src.data_dir / 'update' / 'stale').exists()
-    assert removed == [str(src.data_dir / 'nightly-github')]
-    assert os.listdir(cwd) == []
+    assert downloads(src) == []
 
 
 def test_slash_in_branch_does_not_crash(src):
@@ -193,3 +197,48 @@ def test_slash_in_branch_does_not_crash(src):
     versioncheck.update()
     assert 'feature/x' in src.urls[0]
     assert (src.prog / 'new.txt').read_text() == 'fresh'
+
+
+def test_github_archive_redirect_updates_the_source_install(src):
+    src.redirect = True
+    run_update(src, make_tar([('top/new.txt', 'file', 'fresh')]))
+
+    assert len(src.urls) == 2
+    assert src.urls[-1].startswith('https://codeload.github.com/')
+    assert (src.prog / 'new.txt').read_text() == 'fresh'
+
+
+def test_failed_download_leaves_source_install_intact(src):
+    existing = src.prog / 'new.txt'
+    existing.write_text('installed')
+    version = src.prog / 'version.txt'
+    version.write_text('old')
+    src.disconnect = True
+    run_update(src, make_tar([('top/new.txt', 'file', 'fresh')]))
+
+    assert existing.read_text() == 'installed'
+    assert version.read_text() == 'old'
+    assert list(src.data_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize('limit, cap, reason', [
+    ('_SOURCE_EXPANSION_LIMIT', 1024, 'Expanded source archive exceeds its byte limit'),
+    ('_SOURCE_MEMBER_LIMIT', 1, 'Too many members in the source archive'),
+])
+def test_update_budget_rejections_preserve_installed_files(src, caplog, monkeypatch, limit, cap, reason):
+    monkeypatch.setattr(versioncheck, limit, cap)
+    existing = src.prog / 'new.txt'
+    existing.write_text('installed')
+    version = src.prog / 'version.txt'
+    version.write_text('old')
+
+    run_update(src, make_tar([
+        ('top/new.txt', 'file', 'candidate' * 250),
+        ('top/extra.txt', 'file', 'new file'),
+    ]))
+
+    assert existing.read_text() == 'installed'
+    assert version.read_text() == 'old'
+    assert not (src.prog / 'extra.txt').exists()
+    assert list(src.data_dir.iterdir()) == []
+    assert reason in caplog.text

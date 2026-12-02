@@ -26,6 +26,7 @@ from hashing_passwords import make_hash
 import plexpy
 from plexpy import helpers
 from plexpy import logger
+from plexpy.executor import SHUTDOWN_TIMEOUT
 
 
 def bool_int(value):
@@ -231,6 +232,7 @@ _DO_NOT_DOWNLOAD_KEYS = [
 
 IS_IMPORTING = False
 IMPORT_THREAD = None
+_IMPORT_LOCK = threading.RLock()
 # A signal handler runs shutdown(), which writes the config on the thread that may be writing
 WRITE_LOCK = threading.RLock()
 
@@ -358,13 +360,30 @@ def set_is_importing(value):
 
 def set_import_thread(config=None, backup=False):
     global IMPORT_THREAD
-    if config:
-        if IMPORT_THREAD:
-            return
-        IMPORT_THREAD = threading.Thread(target=import_tautulli_config,
-                                         kwargs={'config': config, 'backup': backup})
-    else:
-        IMPORT_THREAD = None
+    with _IMPORT_LOCK:
+        if config:
+            if IMPORT_THREAD:
+                return
+            IMPORT_THREAD = threading.Thread(target=import_tautulli_config,
+                                             kwargs={'config': config, 'backup': backup})
+        else:
+            IMPORT_THREAD = None
+
+
+def start_import_thread():
+    with _IMPORT_LOCK:
+        if IMPORT_THREAD and IMPORT_THREAD.ident is None:
+            IMPORT_THREAD.start()
+
+
+def wait_for_import(*, timeout=SHUTDOWN_TIMEOUT):
+    with _IMPORT_LOCK:
+        thread = IMPORT_THREAD
+    # A web upload may still be waiting for confirmation, with no worker to drain.
+    if thread and thread.ident is not None:
+        thread.join(timeout)
+        if thread.is_alive():
+            raise TimeoutError('Configuration import did not finish shutting down')
 
 
 def import_tautulli_config(config=None, backup=False):
@@ -376,8 +395,9 @@ def import_tautulli_config(config=None, backup=False):
     try:
         return _import_tautulli_config(config, backup)
     finally:
-        set_import_thread(None)
-        set_is_importing(False)
+        with _IMPORT_LOCK:
+            set_is_importing(False)
+            set_import_thread(None)
 
 
 def _import_tautulli_config(config, backup):

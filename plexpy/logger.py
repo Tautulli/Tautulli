@@ -15,7 +15,13 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+import atexit
+from concurrent.futures import Future, wait
+from contextvars import copy_context
+from copy import copy
+from functools import partial
 from logging import handlers
+from queue import Queue
 
 import logging
 import os
@@ -47,8 +53,17 @@ logger_api = logging.getLogger("tautulli_api")
 logger_plex_websocket = logging.getLogger("plex_websocket")
 logger_web = logging.getLogger("uvicorn")
 
-# Global queue for multiprocessing logging
-queue = None
+_LOGGERS = (logger, logger_api, logger_plex_websocket, logger_web)
+_DEPENDENCY_LOGGERS = tuple(logging.getLogger(name) for name in (
+    'anyio', 'apscheduler', 'asyncio', 'httpcore', 'httpx', 'python_multipart', 'starlette', 'websockets',
+))
+_LOG_QUEUE_CAPACITY = 2048
+_LOG_CONTROL_TIMEOUT = 2
+_RECONFIGURE = object()
+_configure_lock = threading.Lock()
+_delivery = None
+_attached_outputs = {}
+_dependency_propagation = {}
 
 
 def blacklist_config(config):
@@ -109,7 +124,7 @@ class BlacklistFilter(logging.Filter):
         if not plexpy.CONFIG.LOG_BLACKLIST:
             return True
 
-        for item in _BLACKLIST_WORDS:
+        for item in _BLACKLIST_WORDS.copy():
             try:
                 if item in record.msg:
                     record.msg = record.msg.replace(item, 16 * '*')
@@ -266,33 +281,14 @@ class PlexTokenFilter(RegexFilter):
         return text.replace(token, 16 * '*')
 
 
-def initLogger(console=False, log_dir=False, verbose=False):
-    """
-    Setup logging for Tautulli. It uses the logger instance with the name
-    'tautulli'. Three log handlers are added:
+_PRIVACY_FILTERS = (
+    BlacklistFilter(), PublicIPFilter(), PlexDirectIPFilter(), EmailFilter(),
+    UsernameFilter(), PlexTokenFilter(),
+)
 
-    * RotatingFileHandler: for the file tautulli.log
-    * LogListHandler: for Web UI
-    * StreamHandler: for console (if console)
 
-    Console logging is only enabled if console is set to True. This method can
-    be invoked multiple times, during different stages of Tautulli.
-    """
-
-    loggers = (logger, logger_api, logger_plex_websocket, logger_web)
-    log_handlers = {handler for app_logger in loggers for handler in app_logger.handlers}
-    for handler in log_handlers:
-        if isinstance(handler, handlers.RotatingFileHandler):
-            handler.close()
-        elif isinstance(handler, logging.StreamHandler):
-            handler.flush()
-
-    for app_logger in loggers:
-        for handler in app_logger.handlers[:]:
-            app_logger.removeHandler(handler)
-        app_logger.propagate = False
-        app_logger.setLevel(logging.DEBUG if verbose else logging.INFO)
-
+def _configured_outputs(console, log_dir):
+    outputs = {app_logger.name: [] for app_logger in _LOGGERS}
     # Setup file logger
     if log_dir:
         file_formatter = logging.Formatter('%(asctime)s - %(levelname)-7s :: %(threadName)s : %(message)s', '%Y-%m-%d %H:%M:%S')
@@ -303,8 +299,8 @@ def initLogger(console=False, log_dir=False, verbose=False):
         file_handler.setLevel(logging.DEBUG)
         file_handler.setFormatter(file_formatter)
 
-        logger.addHandler(file_handler)
-        logger_web.addHandler(file_handler)
+        outputs[logger.name].append(file_handler)
+        outputs[logger_web.name].append(file_handler)
 
         # Tautulli API logger
         filename = os.path.join(log_dir, FILENAME_API)
@@ -312,7 +308,7 @@ def initLogger(console=False, log_dir=False, verbose=False):
         file_handler.setLevel(logging.DEBUG)
         file_handler.setFormatter(file_formatter)
 
-        logger_api.addHandler(file_handler)
+        outputs[logger_api.name].append(file_handler)
 
         # Tautulli websocket logger
         filename = os.path.join(log_dir, FILENAME_PLEX_WEBSOCKET)
@@ -320,7 +316,7 @@ def initLogger(console=False, log_dir=False, verbose=False):
         file_handler.setLevel(logging.DEBUG)
         file_handler.setFormatter(file_formatter)
 
-        logger_plex_websocket.addHandler(file_handler)
+        outputs[logger_plex_websocket.name].append(file_handler)
 
     # Setup console logger
     if console:
@@ -335,25 +331,168 @@ def initLogger(console=False, log_dir=False, verbose=False):
         stderr_handler.setFormatter(console_formatter)
         stderr_handler.setLevel(logging.WARNING)
 
-        logger.addHandler(stdout_handler)
-        logger.addHandler(stderr_handler)
-        logger_web.addHandler(stdout_handler)
-        logger_web.addHandler(stderr_handler)
+        outputs[logger.name].append(stdout_handler)
+        outputs[logger.name].append(stderr_handler)
+        outputs[logger_web.name].append(stdout_handler)
+        outputs[logger_web.name].append(stderr_handler)
 
-    # Add filters to log handlers
-    # Only add filters after the config file has been initialized
-    # Nothing prior to initialization should contain sensitive information
-    if not plexpy.DEV and plexpy.CONFIG:
-        log_handlers = {handler for app_logger in loggers for handler in app_logger.handlers}
-        for handler in log_handlers:
-            handler.addFilter(BlacklistFilter())
-            handler.addFilter(PublicIPFilter())
-            handler.addFilter(PlexDirectIPFilter())
-            handler.addFilter(EmailFilter())
-            handler.addFilter(UsernameFilter())
-            handler.addFilter(PlexTokenFilter())
+    return outputs
 
-    # Install exception hooks
+
+def _close_outputs(outputs):
+    for handler in {handler for group in outputs.values() for handler in group}:
+        if isinstance(handler, logging.StreamHandler):
+            handler.flush()
+        handler.close()
+
+
+def _attach_outputs(outputs):
+    global _attached_outputs
+    for app_logger in _LOGGERS + _DEPENDENCY_LOGGERS:
+        # Handlers attached by other consumers are outside our lifecycle.
+        owned = _attached_outputs.get(app_logger.name, ())
+        app_logger.handlers = [handler for handler in app_logger.handlers if handler not in owned]
+        app_logger.handlers.extend(outputs.get(app_logger.name, ()))
+    _attached_outputs = outputs
+
+
+class _LogDelivery(handlers.QueueHandler):
+    def __init__(self, outputs):
+        self._capacity = _LOG_QUEUE_CAPACITY
+        # Keep a slot for each control message even when record admission is full.
+        super().__init__(Queue(maxsize=self._capacity + 2))
+        self._outputs = outputs
+        self._pending_configuration = None
+        self._accepting = True
+        self._writer = threading.Thread(target=self._write, name='Tautulli log writer', daemon=True)
+        self._writer.start()
+
+    def emit(self, record):
+        if self._accepting and self.queue.qsize() < self._capacity:
+            super().emit(record)
+
+    def prepare(self, record):
+        # Loggers and other handlers can still use the original record.
+        # The writer resolves deferred messages and looks up traceback source.
+        return partial(copy_context().run, self._format_record, copy(record))
+
+    def _format_record(self, record):
+        prepared = super().prepare(record)
+        if not plexpy.DEV and plexpy.CONFIG:
+            for masker in _PRIVACY_FILTERS:
+                masker.filter(prepared)
+        return prepared
+
+    def handleError(self, record):
+        # Error reporting here would write to stderr from the producer again.
+        pass
+
+    def reconfigure(self, console, log_dir):
+        configured = Future()
+        with self.lock:
+            if not self._accepting:
+                return
+            if self._pending_configuration is None:
+                self.queue.put_nowait(_RECONFIGURE)
+            else:
+                # Reuse the queued marker for the latest settings while output is stalled.
+                self._pending_configuration[2].set_result(None)
+            self._pending_configuration = (console, log_dir, configured)
+
+        if wait((configured,), timeout=_LOG_CONTROL_TIMEOUT).done:
+            configured.result()
+
+    def _write(self):
+        try:
+            while (entry := self.queue.get()) is not None:
+                if entry is _RECONFIGURE:
+                    self._replace_outputs()
+                    continue
+
+                try:
+                    entry = entry()
+                except Exception:
+                    # A malformed message must neither kill the writer nor
+                    # send the original, potentially unmasked record.
+                    del entry
+                    continue
+
+                outputs = self._outputs.get(entry.name.partition('.')[0], self._outputs[logger.name])
+                if not outputs and logging.lastResort:
+                    outputs = (logging.lastResort,)
+                for handler in outputs:
+                    if entry.levelno >= handler.level:
+                        try:
+                            handler.handle(entry)
+                        except Exception:
+                            handler.handleError(entry)
+        finally:
+            _close_outputs(self._outputs)
+
+    def _replace_outputs(self):
+        with self.lock:
+            console, log_dir, configured = self._pending_configuration
+            self._pending_configuration = None
+
+        try:
+            _close_outputs(self._outputs)
+            self._outputs = {app_logger.name: [] for app_logger in _LOGGERS}
+            self._outputs = _configured_outputs(console, log_dir)
+        except Exception as exc:
+            configured.set_exception(exc)
+        else:
+            configured.set_result(None)
+
+    def stop(self):
+        with self.lock:
+            if self._accepting:
+                self._accepting = False
+                self.queue.put_nowait(None)
+        self._writer.join(timeout=_LOG_CONTROL_TIMEOUT)
+        return not self._writer.is_alive()
+
+
+def start_async():
+    """Move managed log delivery to a writer thread after daemonization."""
+    global _delivery
+
+    with _configure_lock:
+        if _delivery is not None:
+            return
+
+        outputs = {app_logger.name: _attached_outputs.get(app_logger.name, ()) for app_logger in _LOGGERS}
+        for handler in {handler for group in outputs.values() for handler in group}:
+            for masker in _PRIVACY_FILTERS:
+                handler.removeFilter(masker)
+
+        _delivery = _LogDelivery(outputs)
+        _attach_outputs({app_logger.name: [_delivery] for app_logger in _LOGGERS + _DEPENDENCY_LOGGERS})
+        for dependency in _DEPENDENCY_LOGGERS:
+            _dependency_propagation[dependency] = dependency.propagate
+            dependency.propagate = False
+
+
+def initLogger(console=False, log_dir=False, verbose=False):
+    """Configure the destinations and verbosity for the application loggers."""
+    with _configure_lock:
+        delivery = _delivery
+        if delivery is None:
+            _close_outputs(_attached_outputs)
+            outputs = _configured_outputs(console, log_dir)
+            if not plexpy.DEV and plexpy.CONFIG:
+                for handler in {handler for group in outputs.values() for handler in group}:
+                    for masker in _PRIVACY_FILTERS:
+                        handler.addFilter(masker)
+
+            _attach_outputs(outputs)
+
+        for app_logger in _LOGGERS:
+            app_logger.propagate = False
+            app_logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+
+    if delivery is not None:
+        delivery.reconfigure(console, log_dir)
+
     initHooks()
 
 
@@ -406,8 +545,34 @@ def initHooks(global_exceptions=True, thread_exceptions=True, pass_original=True
         threading.Thread.__init__ = new_init
 
 
+def _stop_delivery():
+    global _delivery
+
+    with _configure_lock:
+        delivery = _delivery
+    if delivery is None:
+        return True
+    if not delivery.stop():
+        return False
+    with _configure_lock:
+        if _delivery is delivery:
+            _delivery = None
+            _attach_outputs({})
+            for dependency, propagate in _dependency_propagation.items():
+                dependency.propagate = propagate
+            _dependency_propagation.clear()
+    return True
+
+
 def shutdown():
-    logging.shutdown()
+    if _stop_delivery():
+        logging.shutdown()
+
+
+# The standard hook acquires every sink's lock, which may still be held by
+# an OS-blocked writer after the supervisor's drain budget expires.
+atexit.unregister(logging.shutdown)
+atexit.register(shutdown)
 
 
 # Expose logger methods

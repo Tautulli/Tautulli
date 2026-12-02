@@ -15,15 +15,15 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import hashlib
-import requests
 import threading
-import time
 
 import plexpy
 from plexpy import database
 from plexpy import helpers
 from plexpy import logger
+from plexpy import request
 
 
 _PUSH_DISABLED = 'push-disabled'
@@ -112,7 +112,15 @@ def add_mobile_device(device_id=None, device_name=None, device_token=None,
         values['friendly_name'] = friendly_name
 
     try:
-        result = db.upsert(table_name='mobile_devices', key_dict=keys, value_dict=values)
+        with db.transaction():
+            previous = db.select_single("SELECT push_token FROM mobile_devices WHERE device_id = ?", [device_id])
+            if not push_token:
+                values['official'] = 0
+            elif push_token == _PUSH_DISABLED:
+                values['official'] = 2
+            elif previous.get('push_token') != push_token:
+                values['official'] = -1
+            result = db.upsert(table_name='mobile_devices', key_dict=keys, value_dict=values)
         blacklist_logger()
     except Exception as e:
         logger.exception("Tautulli MobileApp :: Failed to register mobile device in the database: %s." % e)
@@ -127,7 +135,6 @@ def add_mobile_device(device_id=None, device_name=None, device_token=None,
     # same token wrote one within the throttle window
     _LAST_SEEN.pop(device_token, None)
     set_last_seen(device_token=device_token)
-    threading.Thread(target=set_official, args=[device_id, push_token]).start()
     return True
 
 
@@ -187,40 +194,30 @@ def delete_mobile_device(mobile_device_id=None, device_id=None):
         return False
 
 
-def set_official(device_id, push_token=None):
+def _save_validation(device_id, push_token, official):
     db = database.MonitorDatabase()
-
-    # App versions before the relay register no push token and cannot receive notifications.
-    official = validate_push_token(push_token=push_token) if push_token else 0
-
-    # An indeterminate result says nothing about the token, so don't let it
-    # clear a device that has already validated.
-    where = "WHERE device_id = ?"
+    # A token may have been replaced during the relay request. An indeterminate
+    # result also says nothing about a matching token already proven live.
+    where = "WHERE device_id = ? AND push_token IS ?"
     if official == -1:
         where += " AND coalesce(official, 0) != 1"
 
     try:
-        result = db.action("UPDATE mobile_devices "
-                           "SET official = ? "
-                           "%s" % where,
-                           args=[official, device_id])
+        db.action(f"UPDATE mobile_devices SET official = ? {where}",
+                  args=[official, device_id, push_token])
     except Exception as e:
-        logger.warn("Tautulli MobileApp :: Failed to set official flag: %s." % e, exc_info=True)
-        return
+        logger.warning("Tautulli MobileApp :: Failed to set official flag: %s.", e, exc_info=True)
 
 
 def set_official_from_delivery(device, official):
-    if device['official'] == official:
-        return
-
     db = database.MonitorDatabase()
-
     try:
-        db.action("UPDATE mobile_devices SET official = ? WHERE device_id = ?",
-                  args=[official, device['device_id']])
+        # A late delivery result must not alter another registration's token.
+        db.action("UPDATE mobile_devices SET official = ? WHERE device_id = ? AND push_token IS ? AND official IS NOT ?",
+                  args=[official, device['device_id'], device['push_token'], official])
     except Exception as e:
-        logger.warn("Tautulli MobileApp :: Failed to set official flag for device %s: %s."
-                    % (relay_device_id(device['push_token']), e), exc_info=True)
+        logger.warning("Tautulli MobileApp :: Failed to set official flag for device %s: %s.",
+                       relay_device_id(device['push_token']), e, exc_info=True)
 
 
 def set_last_seen(device_token=None):
@@ -243,57 +240,60 @@ def set_last_seen(device_token=None):
         return
 
 
-def validate_push_token(push_token):
-    if push_token == _PUSH_DISABLED:
-        return 2
+async def _validate_registration(jobs, device_id, push_token):
+    device_label = relay_device_id(push_token)
+    logger.info("Tautulli MobileApp :: Validating push token for device %s", device_label)
 
-    payload = {'token': push_token}
+    url = f"{plexpy.CONFIG.REMOTE_APP_PUSH_URL.rstrip('/')}/v1/validate"
+    # A 307 or 308 would re-post the push token to wherever Location points.
+    response, error, _ = await request.request_response2_async(
+        jobs.relay_validation_client, url, 'POST', auto_raise=False, json={'token': push_token},
+        timeout=10, allow_redirects=False, verify=True,
+    )
 
-    device_id = relay_device_id(push_token)
-
-    logger.info("Tautulli MobileApp :: Validating push token for device %s", device_id)
-    try:
-        # A 307 or 308 would re-post the push token to wherever Location points.
-        r = requests.post(f"{plexpy.CONFIG.REMOTE_APP_PUSH_URL.rstrip('/')}/v1/validate",
-                          json=payload, timeout=10,
-                          allow_redirects=False)
-        status_code = r.status_code
+    official = -1
+    if response is None:
+        logger.warning("Tautulli MobileApp :: Failed to validate push token for device %s: %s.", device_label, error)
+    else:
         logger.info("Tautulli MobileApp :: Push token validation for device %s returned status code %s",
-                    device_id, status_code)
-        if status_code == 200:
-            return 1
-        elif status_code == 410:
-            return 0
-        # Anything else (rate limited, relay or FCM outage) says nothing about
-        # the token itself, so do not mark the device as invalid.
-        return -1
-    except Exception as e:
-        logger.warn("Tautulli MobileApp :: Failed to validate push token for device %s: %s." % (device_id, e))
-        return -1
+                    device_label, response.status_code)
+        if response.status_code == 200:
+            official = 1
+        elif response.status_code == 410:
+            official = 0
+
+    await jobs.run_database(_save_validation, device_id, push_token, official)
 
 
 def validates_remotely(device):
     return bool(device['push_token']) and device['push_token'] != _PUSH_DISABLED
 
 
-def revalidate_devices():
-    # Runs on every startup; threaded so a blocked host cannot hold up boot.
-    threading.Thread(target=_revalidate_devices).start()
-
-
-def _revalidate_devices():
-    # Re-validating a healthy device risks the relay's per-IP limit on
-    # /v1/validate, and a device that opted out has no registration to check.
-    devices = [d for d in get_mobile_devices() if d['official'] != 1 and validates_remotely(d)]
-
-    if not devices:
+def submit_validation(device_id, push_token):
+    jobs = plexpy._BACKGROUND_JOBS
+    if jobs is None or not validates_remotely({'push_token': push_token}):
         return
 
-    logger.info("Tautulli MobileApp :: Validating %s mobile device registration(s).", len(devices))
+    try:
+        jobs.submit(_validate_registration(jobs, device_id, push_token),
+                    key=(_validate_registration, device_id, push_token))
+    except BlockingIOError:
+        logger.warning("Tautulli MobileApp :: Push token validation could not be queued for device %s.",
+                       relay_device_id(push_token))
 
-    for device in devices:
-        set_official(device['device_id'], device['push_token'])
-        time.sleep(_REVALIDATE_INTERVAL)
+
+async def revalidate_devices(jobs):
+    # The relay rate limits validation by client IP. Healthy devices and
+    # devices that opted out do not need a check.
+    devices = await jobs.run_database(get_mobile_devices)
+    pending = [device for device in devices if device['official'] != 1 and validates_remotely(device)]
+
+    if pending:
+        logger.info("Tautulli MobileApp :: Validating %s mobile device registration(s).", len(pending))
+
+    for device in pending:
+        await _validate_registration(jobs, device['device_id'], device['push_token'])
+        await asyncio.sleep(_REVALIDATE_INTERVAL)
 
 
 def blacklist_logger():

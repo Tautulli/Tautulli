@@ -171,3 +171,64 @@ def test_timeout_is_reported_and_releases_the_slot(upstream, app_config):
             await client.aclose()
 
     asyncio.run(send())
+
+
+def test_full_outbound_queue_rejects_and_cancelled_waiter_makes_room(upstream, app_config):
+    async def scenario():
+        release = asyncio.Event()
+        started = asyncio.Event()
+        arrivals = []
+
+        async def receive(outbound):
+            path = outbound.url.path
+            arrivals.append(path)
+            if path == '/held':
+                started.set()
+                await release.wait()
+            return httpx.Response(200, text=path)
+
+        upstream(receive)
+        client = AsyncHTTPClient(max_connections=1, max_pending=2)
+
+        async def send(path):
+            return await request.request_response2_async(client, 'http://upstream.invalid' + path)
+
+        async def queue(path):
+            ready = asyncio.Event()
+
+            async def start():
+                ready.set()
+                return await send(path)
+
+            pending = asyncio.create_task(start())
+            await asyncio.wait_for(ready.wait(), 2)
+            return pending
+
+        running = asyncio.create_task(send('/held'))
+        pending = [running]
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            first, second = await queue('/cancelled'), await queue('/queued')
+            pending.extend((first, second))
+            for _ in range(10):
+                rejected = await asyncio.wait_for(send('/overload'), 2)
+                assert rejected == (None, 'Request to the remote host timed out.', None)
+
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            replacement = await queue('/replacement')
+            pending.append(replacement)
+            assert not replacement.done()
+            assert arrivals == ['/held']
+
+            release.set()
+            responses = await asyncio.wait_for(asyncio.gather(running, second, replacement), 2)
+            assert [response.text for response, _, _ in responses] == ['/held', '/queued', '/replacement']
+            assert arrivals == ['/held', '/queued', '/replacement']
+        finally:
+            release.set()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await client.aclose()
+
+    asyncio.run(scenario())

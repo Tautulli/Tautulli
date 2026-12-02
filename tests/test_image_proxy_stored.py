@@ -1,11 +1,10 @@
 """The image proxy fetches an http image only when Tautulli stored its URL."""
 
-import asyncio
-
 import pytest
 
 from plexpy import pmsconnect
 from plexpy import webserve
+from tests.web_helpers import run_web
 
 IMG = "http://img.invalid/a.png"
 OTHER = "http://img.invalid/b.png"
@@ -27,7 +26,7 @@ def proxy(app_db, app_config, tmp_path, monkeypatch):
 
 
 def get(**kwargs):
-    return asyncio.run(webserve.WebInterface().real_pms_image_proxy(**kwargs))
+    return run_web(webserve.WebInterface().real_pms_image_proxy(**kwargs))
 
 
 def history(db, **values):
@@ -126,7 +125,7 @@ def test_unstored_url_with_return_hash_writes_nothing(proxy, app_db):
 
 def test_hash_route_serves_an_http_image_stored_in_the_hash_table(proxy, app_db):
     app_db.upsert("image_hash_lookup", {"img_hash": "abc"}, {"img": IMG, "rating_key": None})
-    assert asyncio.run(webserve.WebInterface().image("abc.png")) == IMAGE
+    assert run_web(webserve.WebInterface().image("abc.png")) == IMAGE
     assert proxy == [IMG]
 
 

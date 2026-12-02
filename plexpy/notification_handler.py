@@ -17,20 +17,24 @@
 
 import bleach
 from collections import Counter, defaultdict
+import asyncio
+from contextlib import closing, contextmanager
 from functools import partial
 import hashlib
 from itertools import groupby
 import json
 from operator import itemgetter
 import os
+from queue import Empty, Full, Queue
 import re
 from string import Formatter
-import threading
+from threading import Lock
 import time
 import types
 from typing import Any, Callable, Optional
 
 import arrow
+from anyio import CapacityLimiter, to_thread
 import musicbrainzngs
 
 import plexpy
@@ -43,35 +47,128 @@ from plexpy import helpers
 from plexpy import notifiers
 from plexpy import pmsconnect
 from plexpy import request
+from plexpy.async_http import AsyncHTTPClient
 
 
-def process_queue():
-    queue = plexpy.NOTIFY_QUEUE
+class NotificationQueue(Queue):
+    """Bound pending work without blocking its producers or consumers."""
+
+    def __init__(self, maxsize=256):
+        if maxsize < 1:
+            raise ValueError('The notification queue requires a positive capacity')
+        super().__init__(maxsize)
+        self._wake_lock = Lock()
+        self._wake = None
+        self._wake_pending = False
+        self._overflowed = False
+
+    def put(self, item, block=True, timeout=None):
+        try:
+            # Consumers enqueue derived notifications too. Waiting for a
+            # free slot here could block every consumer of a full queue.
+            super().put(item, block=False)
+        except Full:
+            if not block:
+                raise
+            with self._wake_lock:
+                first_drop = not self._overflowed
+                self._overflowed = True
+            if first_drop:
+                logger.warning("Tautulli NotificationHandler :: Notification queue full. Dropping excess notifications.")
+            return False
+
+        with self._wake_lock:
+            self._overflowed = False
+            wake = self._wake
+            if wake is None or self._wake_pending:
+                return True
+            self._wake_pending = True
+
+        loop = wake[0]
+        try:
+            loop.call_soon_threadsafe(self._wake_receiver, wake)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+        return True
+
+    def _wake_receiver(self, wake):
+        with self._wake_lock:
+            if self._wake is wake:
+                self._wake_pending = False
+                wake[1].set()
+
+    @contextmanager
+    def receive(self):
+        ready = asyncio.Event()
+        wake = asyncio.get_running_loop(), ready
+        with self._wake_lock:
+            self._wake = wake
+            self._wake_pending = False
+
+        async def get():
+            while True:
+                # Clear before checking the thread-safe queue so an arriving
+                # producer cannot lose its wakeup between the check and wait.
+                ready.clear()
+                try:
+                    return self.get_nowait()
+                except Empty:
+                    await ready.wait()
+
+        try:
+            yield get
+        finally:
+            with self._wake_lock:
+                if self._wake is wake:
+                    self._wake = None
+                    self._wake_pending = False
+
+
+def enqueue_manual_notification(item):
+    try:
+        plexpy.NOTIFY_QUEUE.put_nowait(item)
+    except Full:
+        return False
+    return True
+
+
+async def _process_queue(queue, get, client, run_database, run_legacy):
     while True:
-        params = queue.get()
-        
-        if params is None:
-            break
-        elif params:
-            try:
-                if 'notification' in params:
-                    notify(**params)
-                else:
-                    add_notifier_each(**params)
-            except Exception as e:
-                logger.exception("Tautulli NotificationHandler :: Notification thread exception: %s" % e)
-
-        queue.task_done()
-
-    logger.info("Tautulli NotificationHandler :: Notification thread exiting...")
+        params = await get()
+        try:
+            if not params:
+                continue
+            if 'notification' in params:
+                await notify(client, run_database, run_legacy, **params)
+            else:
+                await run_legacy(add_notifier_each, **params)
+        except Exception:
+            logger.exception("Tautulli NotificationHandler :: Notification worker failed")
+        finally:
+            queue.task_done()
 
 
-def start_threads(num_threads=1):
-    logger.info("Tautulli NotificationHandler :: Starting background notification handler ({} threads).".format(num_threads))
-    for x in range(num_threads):
-        thread = threading.Thread(target=process_queue)
-        thread.daemon = True
-        thread.start()
+async def _process_notifications(queue, run_database, num_workers):
+    client = AsyncHTTPClient(max_connections=num_workers)
+    legacy_capacity = CapacityLimiter(num_workers)
+
+    async def run_legacy(operation, /, *args, **kwargs):
+        return await to_thread.run_sync(partial(operation, *args, **kwargs), limiter=legacy_capacity)
+
+    try:
+        with queue.receive() as get:
+            async with asyncio.TaskGroup() as workers:
+                for _ in range(num_workers):
+                    workers.create_task(_process_queue(queue, get, client, run_database, run_legacy))
+    finally:
+        await client.aclose()
+
+
+def start_jobs(jobs, num_workers):
+    if num_workers > 0:
+        logger.info("Tautulli NotificationHandler :: Starting %s background notification workers.", num_workers)
+        jobs.submit(_process_notifications(plexpy.NOTIFY_QUEUE, jobs.run_database, num_workers))
 
 
 def add_notifier_each(notifier_id=None, notify_action=None, stream_data=None, timeline_data=None, manual_trigger=False, **kwargs):
@@ -398,7 +495,7 @@ def poster_required(notifier_config, notify_action):
     return 'poster_url' in text or 'poster_title' in text
 
 
-def notify(notifier_id=None, notify_action=None, stream_data=None, timeline_data=None, parameters=None, **kwargs):
+def _prepare_notification(notifier_id, notify_action, session, parameters, kwargs):
     logger.info("Tautulli NotificationHandler :: Preparing notification for notifier_id %s." % notifier_id)
 
     notifier_config = notifiers.get_notifier_config(notifier_id=notifier_id, load_config_options=False)
@@ -426,7 +523,7 @@ def notify(notifier_id=None, notify_action=None, stream_data=None, timeline_data
                                                        as_json=notifier_config['config'].get('as_json', False))
 
     # Set the notification state in the db
-    notification_id = set_notify_state(session=stream_data or timeline_data,
+    notification_id = set_notify_state(session=session,
                                        notifier=notifier_config,
                                        notify_action=notify_action,
                                        subject=subject,
@@ -434,19 +531,24 @@ def notify(notifier_id=None, notify_action=None, stream_data=None, timeline_data
                                        script_args=script_args,
                                        parameters=parameters)
 
-    # Send the notification
-    success = notifiers.send_notification(notifier_id=notifier_config['id'],
-                                          subject=subject,
-                                          body=body,
-                                          script_args=script_args,
-                                          notify_action=notify_action,
-                                          notification_id=notification_id,
-                                          notifier_config=notifier_config,
-                                          parameters=parameters or {},
-                                          **kwargs)
+    return notifier_config, subject, body, script_args, notification_id
+
+
+async def notify(client, run_database, run_legacy, /, notifier_id=None, notify_action=None,
+                 stream_data=None, timeline_data=None, parameters=None, **kwargs):
+    prepared = await run_database(_prepare_notification, notifier_id, notify_action,
+                                  stream_data or timeline_data, parameters, kwargs)
+    if not prepared:
+        return
+
+    notifier_config, subject, body, script_args, notification_id = prepared
+    success = await notifiers.send_notification(
+        client, run_database, run_legacy, subject, body, notify_action, notification_id,
+        notifier_config, script_args=script_args, parameters=parameters or {}, **kwargs
+    )
 
     if success:
-        set_notify_success(notification_id)
+        await run_database(set_notify_success, notification_id)
         return notification_id
 
 
@@ -1562,6 +1664,48 @@ def format_group_index(group_keys):
 
 def get_img_info(img=None, rating_key=None, title='', width=1000, height=1500,
                  opacity=100, background='000000', blur=0, fallback=None):
+    with closing(_image_hosting_steps(img, rating_key, title, width, height, opacity, background, blur,
+                                      fallback)) as workflow:
+        result = None
+        while True:
+            try:
+                resource, operation = workflow.send(result)
+            except StopIteration as done:
+                return done.value
+
+            if resource == 'plex':
+                pms, options = operation
+                result = pms.get_image(refresh=True, **options)
+            elif resource == 'imgur':
+                result = helpers.upload_to_imgur(**operation)
+            else:
+                result = operation()
+
+
+async def get_img_info_async(plex_client, integration_client, run_database, run_legacy, /, img=None,
+                             rating_key=None, title='', width=1000, height=1500, opacity=100,
+                             background='000000', blur=0, fallback=None):
+    with closing(_image_hosting_steps(img, rating_key, title, width, height, opacity, background, blur,
+                                      fallback)) as workflow:
+        result = None
+        while True:
+            try:
+                resource, operation = workflow.send(result)
+            except StopIteration as done:
+                return done.value
+
+            if resource == 'plex':
+                pms, options = operation
+                result = await pms.get_image_async(plex_client, refresh=True, **options)
+            elif resource == 'imgur':
+                result = await helpers.upload_to_imgur_async(integration_client, **operation)
+            elif resource == 'database':
+                result = await run_database(operation)
+            else:
+                result = await run_legacy(operation)
+
+
+def _image_hosting_steps(img, rating_key, title, width, height, opacity, background, blur, fallback):
     img_info = {'img_title': '', 'img_url': ''}
 
     if not rating_key and not img:
@@ -1614,36 +1758,35 @@ def get_img_info(img=None, rating_key=None, title='', width=1000, height=1500,
 
     # Try to retrieve poster info from the database
     data_factory = datafactory.DataFactory()
-    database_img_info = data_factory.get_img_info(service=service, **image_info)
+    database_img_info = yield 'database', partial(data_factory.get_img_info, service=service, **image_info)
 
     if database_img_info:
         img_info = database_img_info[0]
 
     elif not database_img_info and img:
-        pms_connect = pmsconnect.PmsConnect()
-        result = pms_connect.get_image(refresh=True, **image_info)
+        pms_connect = yield 'database', pmsconnect.PmsConnect
+        transcode = {key: value for key, value in image_info.items() if key not in ('rating_key', 'fallback')}
+        result = yield 'plex', (pms_connect, transcode)
 
         if result and result[0]:
             img_url = delete_hash = ''
 
+            upload_options = dict(img_data=result[0], img_title=title, rating_key=rating_key, fallback=fallback)
             if service == 'imgur':
-                img_url, delete_hash = helpers.upload_to_imgur(img_data=result[0],
-                                                               img_title=title,
-                                                               rating_key=rating_key,
-                                                               fallback=fallback)
+                img_url, delete_hash = yield 'imgur', upload_options
             elif service == 'cloudinary':
-                img_url = helpers.upload_to_cloudinary(img_data=result[0],
-                                                       img_title=title,
-                                                       rating_key=rating_key,
-                                                       fallback=fallback)
+                img_url = yield 'legacy', partial(helpers.upload_to_cloudinary, **upload_options)
 
             if img_url:
-                img_hash = set_hash_image_info(**image_info)
-                data_factory.set_img_info(img_hash=img_hash,
-                                          img_title=title,
-                                          img_url=img_url,
-                                          delete_hash=delete_hash,
-                                          service=service)
+                def store():
+                    img_hash = set_hash_image_info(**image_info)
+                    data_factory.set_img_info(img_hash=img_hash,
+                                              img_title=title,
+                                              img_url=img_url,
+                                              delete_hash=delete_hash,
+                                              service=service)
+
+                yield 'database', store
 
                 img_info = {'img_title': title, 'img_url': img_url}
 
@@ -1658,7 +1801,7 @@ def get_img_info(img=None, rating_key=None, title='', width=1000, height=1500,
                       'fallback': fallback,
                       'img_title': title}
 
-        transformed_url = helpers.cloudinary_transform(**image_info)
+        transformed_url = yield 'legacy', partial(helpers.cloudinary_transform, **image_info)
         if transformed_url:
             img_info['img_url'] = transformed_url
 

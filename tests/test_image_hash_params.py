@@ -1,12 +1,11 @@
 """The /image/<hash> route has no login. Its query string must not steer the PMS fetch."""
 
-import asyncio
-
 import pytest
 
 from plexpy import notification_handler
 from plexpy import pmsconnect
 from plexpy import webserve
+from tests.web_helpers import run_web
 
 INFO = {
     "img": "/library/metadata/1/thumb/2",
@@ -36,7 +35,7 @@ def fetches(app_config, tmp_path, monkeypatch):
 
 
 def test_hash_request_serves_the_stored_image(fetches):
-    assert asyncio.run(webserve.WebInterface().image("abc123")) == b"image"
+    assert run_web(webserve.WebInterface().image("abc123")) == b"image"
     (call,) = fetches
     assert call["img"] == "/library/metadata/1/thumb"
     assert call["width"] == 300
@@ -48,7 +47,7 @@ def test_hash_request_serves_the_stored_image(fetches):
 
 @pytest.mark.parametrize("key, value", [("refresh", "true"), ("clip", "true"), ("img_format", "jpg"), ("return_hash", "true")])
 def test_hash_request_ignores_query_parameter(fetches, key, value):
-    assert asyncio.run(webserve.WebInterface().image("abc123", **{key: value})) == b"image"
+    assert run_web(webserve.WebInterface().image("abc123", **{key: value})) == b"image"
     (call,) = fetches
     assert call["refresh"] is False
     assert call["clip"] is False

@@ -15,12 +15,13 @@ calls = []
 
 class FakeLibraries(object):
     """Records each call and returns an empty result in place of the PMS crawl."""
-    def __getattr__(self, name):
-        def method(*args, **kwargs):
-            calls.append(name)
-            return {"success": True, "data": [], "recordsTotal": 0, "recordsFiltered": 0, "draw": 1}
-        return method
+    def get_media_info_file_sizes(self, **kwargs):
+        calls.append('get_media_info_file_sizes')
+        return True
 
+    async def get_datatables_media_info(self, client, filesystem, database_work, **kwargs):
+        calls.append('get_datatables_media_info')
+        return {"data": [], "recordsTotal": 0, "recordsFiltered": 0, "draw": 1}
 
 
 @pytest.fixture

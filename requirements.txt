@@ -34,6 +34,7 @@ tzlocal==5.4.5
 urllib3==2.8.0
 uvicorn==0.55.0
 websocket-client==1.9.2
+websockets==17.4
 xmltodict==1.0.4
 
 # facebook-sdk==3.1.0  # Manually patched for Python 3.13
