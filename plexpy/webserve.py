@@ -4150,6 +4150,10 @@ class WebInterface(object):
                      }
             ```
         """
+        if config.IMPORT_THREAD or plexpy.SIGNAL:
+            return {'result': 'error',
+                    'message': 'A config import or restart is in progress. Please wait until Tautulli restarts to import a database.'}
+
         if database_path:
             database_file_name = os.path.basename(database_path)
             database_cache_path = os.path.join(plexpy.CONFIG.CACHE_DIR, database_file_name + '.import.db')
