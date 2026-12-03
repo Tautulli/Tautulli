@@ -183,6 +183,7 @@ def _import_tautulli_db_rows(database, method):
     if method == 'merge':
         logger.info("Tautulli Database :: Creating temporary database tables to re-index grouped session history.")
         for table_name in session_history_tables:
+            db.action("DROP TABLE IF EXISTS {table}_copy".format(table=table_name))
             db.action("CREATE TABLE {table}_copy AS SELECT * FROM import_db.{table}".format(table=table_name))
             db.action("UPDATE {table}_copy SET id = id + ?".format(table=table_name),
                       [session_history_rows])
