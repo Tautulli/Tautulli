@@ -6634,7 +6634,7 @@ class WebInterface(object):
                                         Ignored when before and after are both sent.
                 stats_type (str):       'plays' or 'duration'
                 stats_start (int)       The row number of the stat item to start at, 0
-                stats_count (int):      The number of stat items to return, 5
+                stats_count (int):      The number of stat items to return, 10
                 stat_id (str):          A single stat to return, 'top_movies', 'popular_movies',
                                         'top_tv', 'popular_tv', 'top_music', 'popular_music', 'top_libraries',
                                         'top_users', 'top_platforms', 'last_watched', 'most_concurrent'
@@ -6644,7 +6644,6 @@ class WebInterface(object):
                 after (str):            Stats after and including the date, "YYYY-MM-DD"
                 include_archived (int): 0 or 1, include archived users and libraries.
                                         With 0, user_id or section_id still matches its archived user or library.
-                                        most_concurrent ignores user_id and section_id.
 
             Returns:
                 json:
