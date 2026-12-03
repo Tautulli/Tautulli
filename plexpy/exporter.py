@@ -2619,8 +2619,7 @@ def delete_all_exports():
     if not os.path.exists(export_dir):
         os.makedirs(export_dir)
 
-    database.delete_exports()
-    return True
+    return database.delete_exports()
 
 
 def cancel_exports():
