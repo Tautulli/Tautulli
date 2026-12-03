@@ -377,8 +377,8 @@ def import_tautulli_config(config=None, backup=False):
     try:
         return _import_tautulli_config(config, backup)
     finally:
-        set_import_thread(None)
         set_is_importing(False)
+        set_import_thread(None)
 
 
 def _import_tautulli_config(config, backup):

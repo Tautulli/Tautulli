@@ -4216,6 +4216,9 @@ class WebInterface(object):
             return {'result': 'error',
                     'message': 'Database import is in progress. Please wait until it is finished to import a config.'}
 
+        if config.IMPORT_THREAD:
+            return {'result': 'error', 'message': 'A config import is already pending. Restart Tautulli to cancel it.'}
+
         if config_file:
             config_file_name = os.path.basename(config_file.filename)
             config_path = os.path.join(plexpy.CONFIG.CACHE_DIR, config_file_name + '.import.ini')
@@ -4571,8 +4574,9 @@ class WebInterface(object):
     @cherrypy.tools.allow(methods=['POST'])
     @requireAuth(member_of("admin"))
     def restart_import_config(self, **kwargs):
-        if config.IMPORT_THREAD:
-            config.IMPORT_THREAD.start()
+        thread = config.IMPORT_THREAD
+        if thread and thread.ident is None:
+            thread.start()
         return self.do_state_change(None, 'Importing a Config', 15)
 
     @cherrypy.expose
