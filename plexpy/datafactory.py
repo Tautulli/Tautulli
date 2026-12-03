@@ -2242,7 +2242,7 @@ class DataFactory(object):
             result_themoviedb = monitor_db.action("DELETE FROM themoviedb_lookup WHERE rating_key = ?", [rating_key])
             result_tvmaze = monitor_db.action("DELETE FROM tvmaze_lookup WHERE rating_key = ?", [rating_key])
             result_musicbrainz = monitor_db.action("DELETE FROM musicbrainz_lookup WHERE rating_key = ?", [rating_key])
-            return bool(result_themoviedb or result_tvmaze or result_musicbrainz)
+            return bool(result_themoviedb.rowcount or result_tvmaze.rowcount or result_musicbrainz.rowcount)
         elif service and delete_all:
             if service.lower() in ('themoviedb', 'tvmaze', 'musicbrainz'):
                 logger.info("Tautulli DataFactory :: Deleting all lookup info for '%s' from the database."
