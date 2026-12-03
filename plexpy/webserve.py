@@ -5291,7 +5291,7 @@ class WebInterface(object):
                 None
 
             Optional parameters:
-                logfile (int):          The name of the Plex log file,
+                logfile (str):          The name of the Plex log file,
                                         e.g. "Plex Media Server", "Plex Media Scanner"
 
             Returns:
