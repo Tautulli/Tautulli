@@ -7490,8 +7490,9 @@ class WebInterface(object):
                 theme_level (int):         The level of theme images to export (default 0)
                 custom_fields (str):       Comma separated list of custom fields to export
                                            in addition to the export level selected
-                export_type (str):         'collection' or 'playlist' for library/user export,
-                                           otherwise default to all library items
+                export_type (str):         'collection' or 'playlist' for library export,
+                                           otherwise default to all library items.
+                                           user_id needs 'playlist', even with rating_key.
                 individual_files (bool):   Export each item as an individual file for library/user export.
 
             Returns:
