@@ -1158,9 +1158,12 @@ class WebInterface(object):
             Required parameters:
                 server_id (str):        The Plex server identifier of the library section
                 section_id (str):       The id of the Plex library section
+                or
+                row_ids (str):          Comma separated library row_id values from get_libraries_table, e.g. "2,3,8"
+                                        (Note: row_ids overrides server_id and section_id)
 
             Optional parameters:
-                row_ids (str):          Comma separated library row_id values from get_libraries_table, e.g. "2,3,8"
+                None
 
             Returns:
                 None
@@ -1192,6 +1195,7 @@ class WebInterface(object):
                 section_id (str):       The id of the Plex library section
                 or
                 row_ids (str):          Comma separated library row_id values from get_libraries_table, e.g. "2,3,8"
+                                        (Note: row_ids overrides server_id and section_id)
 
             Optional parameters:
                 None
@@ -1869,9 +1873,12 @@ class WebInterface(object):
             ```
             Required parameters:
                 user_id (str):          The id of the Plex user
+                or
+                row_ids (str):          Comma separated user row_id values from get_users_table, e.g. "2,3,8"
+                                        (Note: row_ids overrides user_id)
 
             Optional parameters:
-                row_ids (str):          Comma separated user row_id values from get_users_table, e.g. "2,3,8"
+                None
 
             Returns:
                 None
@@ -1900,6 +1907,7 @@ class WebInterface(object):
                 user_id (str):          The id of the Plex user
                 or
                 row_ids (str):          Comma separated user row_id values from get_users_table, e.g. "2,3,8"
+                                        (Note: row_ids overrides user_id)
 
             Optional parameters:
                 None
