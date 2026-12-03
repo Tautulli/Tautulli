@@ -7644,10 +7644,11 @@ class WebInterface(object):
 
             ```
             Required parameters:
-                export_id (int):          The row id of the exported file to delete
+                export_id (int):          The row id of the exported file to delete, OR
+                delete_all (bool):        'true' to delete all exported files
 
             Optional parameters:
-                delete_all (bool):        'true' to delete all exported files
+                None
 
             Returns:
                 None
