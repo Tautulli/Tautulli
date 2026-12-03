@@ -138,7 +138,7 @@ DOCUMENTATION :: END
     $('#undelete-library').click(function () {
         var msg = 'Are you sure you want to restore the <strong>${data["section_name"]}</strong> library?';
         var url = 'undelete_library';
-        confirmAjaxCall(url, msg, { section_id: '${data["section_id"]}' }, null, function () { location.reload(); });
+        confirmAjaxCall(url, msg, { row_ids: '${data["row_id"]}' }, null, function () { location.reload(); });
     });
 
     $('#delete-library').click(function () {
