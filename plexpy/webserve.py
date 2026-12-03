@@ -2366,7 +2366,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2412,7 +2412,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2458,7 +2458,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2504,7 +2504,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2550,7 +2550,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2596,7 +2596,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2642,7 +2642,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2727,7 +2727,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2772,7 +2772,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2817,7 +2817,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
@@ -2862,7 +2862,7 @@ class WebInterface(object):
                 y_axis (str):           "plays" or "duration"
                 user_id (str):          Comma separated list of user id to filter the data
                 include_archived (int): 0 or 1, include archived users and libraries
-                grouping (int):         0 or 1
+                grouping (int):         0 or 1, used only with y_axis "plays"
 
             Returns:
                 json:
