@@ -2760,6 +2760,8 @@ def get_custom_fields(media_type, sub_media_type=None):
 
     collection_sub_media_types = {'movie', 'show', 'artist', 'album', 'photoalbum'}
     playlist_sub_media_types = {'video', 'audio', 'photo'}
+    if media_type not in ('collection', 'playlist'):
+        sub_media_type = None
     sub_media_type = {s.strip().lower() for s in (sub_media_type or '').split(',')}
 
     export = Export()
@@ -2774,9 +2776,9 @@ def get_custom_fields(media_type, sub_media_type=None):
     sub_media_types = list(sub_media_type.difference(playlist_sub_media_types))
     if media_type == 'playlist' and 'video' in sub_media_type:
         sub_media_types += ['movie', 'episode']
-    elif media_type == 'playlist' and 'audio' in sub_media_type:
+    if media_type == 'playlist' and 'audio' in sub_media_type:
         sub_media_types += ['track']
-    elif media_type == 'playlist' and 'photo' in sub_media_type:
+    if media_type == 'playlist' and 'photo' in sub_media_type:
         sub_media_types += ['photo']
 
     metadata_levels_map, media_info_levels_map = export.return_attrs_level_map(media_type)
