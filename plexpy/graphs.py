@@ -541,7 +541,7 @@ class Graphs(object):
                         "    GROUP BY %s) AS sh " \
                         "GROUP BY sh.platform " \
                         "ORDER BY total_duration DESC " \
-                        "LIMIT 10" % (timestamp, user_cond, group_by)
+                        "LIMIT 10" % (timestamp, user_cond, 'session_history.id')
 
                 result = monitor_db.select(query)
         except Exception as e:
@@ -732,7 +732,7 @@ class Graphs(object):
                         "    WHERE session_history.stopped >= %s %s" \
                         "    GROUP BY date_played, %s) AS sh " \
                         "GROUP BY sh.date_played " \
-                        "ORDER BY sh.started" % (timestamp, user_cond, group_by)
+                        "ORDER BY sh.started" % (timestamp, user_cond, 'session_history.id')
 
                 result = monitor_db.select(query)
         except Exception as e:
@@ -920,7 +920,7 @@ class Graphs(object):
                         "JOIN session_history_media_info AS shmi ON shmi.id = sh.id " \
                         "GROUP BY resolution " \
                         "ORDER BY total_duration DESC " \
-                        "LIMIT 10" % (timestamp, user_cond, group_by)
+                        "LIMIT 10" % (timestamp, user_cond, 'session_history.id')
 
                 result = monitor_db.select(query)
         except Exception as e:
@@ -1024,7 +1024,7 @@ class Graphs(object):
                         "JOIN session_history_media_info AS shmi ON shmi.id = sh.id " \
                         "GROUP BY resolution " \
                         "ORDER BY total_duration DESC " \
-                        "LIMIT 10" % (timestamp, user_cond, group_by)
+                        "LIMIT 10" % (timestamp, user_cond, 'session_history.id')
 
                 result = monitor_db.select(query)
         except Exception as e:
@@ -1098,7 +1098,7 @@ class Graphs(object):
                         "    GROUP BY %s) AS sh " \
                         "GROUP BY sh.platform " \
                         "ORDER BY total_duration DESC " \
-                        "LIMIT 10" % (timestamp, user_cond, group_by)
+                        "LIMIT 10" % (timestamp, user_cond, 'session_history.id')
 
                 result = monitor_db.select(query)
         except Exception as e:
@@ -1179,7 +1179,7 @@ class Graphs(object):
                         "JOIN users AS u ON u.user_id = sh.user_id " \
                         "GROUP BY u.user_id " \
                         "ORDER BY total_duration DESC " \
-                        "LIMIT 10" % (timestamp, user_cond, group_by)
+                        "LIMIT 10" % (timestamp, user_cond, 'session_history.id')
 
                 result = monitor_db.select(query)
         except Exception as e:
