@@ -1200,7 +1200,7 @@ class Libraries(object):
                 logger.warn("Tautulli Libraries :: Library history not deleted for library section_id %s "
                             "because library server_id %s does not match Plex server identifier %s."
                             % (section_id, server_id, plexpy.CONFIG.PMS_IDENTIFIER))
-                delete_success = True
+                delete_success = not purge_only
 
             if purge_only:
                 return delete_success
