@@ -1150,7 +1150,9 @@ class DataFactory(object):
                             "   GROUP BY %s) AS sh " \
                             "GROUP BY sh.platform " \
                             "ORDER BY %s DESC, sh.started DESC " \
-                            "LIMIT %s OFFSET %s " % (where_timeframe[4:], where_id, group_by, sort_type, stats_count, stats_start)
+                            "LIMIT %s OFFSET %s " % (where_timeframe[4:], where_id,
+                                                     group_by if sort_type == 'total_plays' else 'session_history.id',
+                                                     sort_type, stats_count, stats_start)
                     result = monitor_db.select(query, args=where_timeframe_args + where_id_args)
                 except Exception as e:
                     logger.exception("Tautulli DataFactory :: Unable to execute database query for get_home_stats: top_platforms: %s." % e)
