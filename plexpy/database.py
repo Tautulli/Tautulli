@@ -136,25 +136,25 @@ def import_tautulli_db(database=None, method=None, backup=False):
                     "Please wait until it is complete before importing another database.")
         return False
 
-    db_validate = validate_database(database=database)
-    if not db_validate == 'success':
-        logger.error("Tautulli Database :: Failed to import Tautulli database: %s", db_validate)
-        return False
-
-    if method not in ('merge', 'overwrite'):
-        logger.error("Tautulli Database :: Failed to import Tautulli database: invalid import method '%s'", method)
-        return False
-
-    if backup:
-        # Make a backup of the current database first
-        logger.info("Tautulli Database :: Creating a database backup before importing.")
-        if not make_backup():
-            logger.error("Tautulli Database :: Failed to import Tautulli database: failed to create database backup")
-            return False
-
-    logger.info("Tautulli Database :: Importing Tautulli database '%s' with import method '%s'...", database, method)
     set_is_importing(True)
     try:
+        db_validate = validate_database(database=database)
+        if not db_validate == 'success':
+            logger.error("Tautulli Database :: Failed to import Tautulli database: %s", db_validate)
+            return False
+
+        if method not in ('merge', 'overwrite'):
+            logger.error("Tautulli Database :: Failed to import Tautulli database: invalid import method '%s'", method)
+            return False
+
+        if backup:
+            # Make a backup of the current database first
+            logger.info("Tautulli Database :: Creating a database backup before importing.")
+            if not make_backup():
+                logger.error("Tautulli Database :: Failed to import Tautulli database: failed to create database backup")
+                return False
+
+        logger.info("Tautulli Database :: Importing Tautulli database '%s' with import method '%s'...", database, method)
         _import_tautulli_db_rows(database, method)
     finally:
         set_is_importing(False)
