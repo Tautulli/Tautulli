@@ -161,7 +161,7 @@ def get_version_from_file():
         with open(version_file, 'r') as f:
             current_version = f.read().strip(' \n\r')
     else:
-        current_version = None
+        current_version = common.RELEASE
 
     if os.path.isfile(branch_file):
         with open(branch_file, 'r') as f:

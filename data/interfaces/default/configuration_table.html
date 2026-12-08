@@ -20,7 +20,7 @@ DOCUMENTATION :: END
 
 <table class="config-info-table small-muted">
     <tbody>
-        % if plexpy.CURRENT_VERSION:
+        % if plexpy.CURRENT_VERSION and plexpy.CURRENT_VERSION != common.RELEASE:
         <tr>
             <td>Git Branch:</td>
             <td><a class="no-highlight" href="${anon_url('https://github.com/%s/%s/tree/%s' % (plexpy.CONFIG.GIT_USER, plexpy.CONFIG.GIT_REPO, plexpy.CONFIG.GIT_BRANCH))}" target="_blank" rel="noreferrer">${plexpy.CONFIG.GIT_BRANCH}</a></td>
