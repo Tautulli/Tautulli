@@ -4154,44 +4154,52 @@ class WebInterface(object):
             return {'result': 'error',
                     'message': 'A config import or restart is in progress. Please wait until Tautulli restarts to import a database.'}
 
-        if database.IS_IMPORTING:
+        if not database.claim_import():
             return {'result': 'error',
                     'message': 'Database import is in progress. Please wait until it is finished to import another database.'}
 
-        if database_path:
-            database_file_name = os.path.basename(database_path)
-            database_cache_path = os.path.join(plexpy.CONFIG.CACHE_DIR, database_file_name + '.import.db')
-            logger.info("Received database file '%s' for import. Saving to cache: %s",
-                        database_file_name, database_cache_path)
-            database_path = shutil.copyfile(database_path, database_cache_path)
+        started = False
+        try:
+            if database_path:
+                database_file_name = os.path.basename(database_path)
+                database_cache_path = os.path.join(plexpy.CONFIG.CACHE_DIR, database_file_name + '.import.db')
+                logger.info("Received database file '%s' for import. Saving to cache: %s",
+                            database_file_name, database_cache_path)
+                database_path = shutil.copyfile(database_path, database_cache_path)
 
-        elif database_file:
-            database_file_name = os.path.basename(database_file.filename)
-            database_path = os.path.join(plexpy.CONFIG.CACHE_DIR, database_file_name + '.import.db')
-            logger.info("Received database file '%s' for import. Saving to cache: %s",
-                        database_file_name, database_path)
-            with open(database_path, 'wb') as f:
-                while True:
-                    data = database_file.file.read(8192)
-                    if not data:
-                        break
-                    f.write(data)
+            elif database_file:
+                database_file_name = os.path.basename(database_file.filename)
+                database_path = os.path.join(plexpy.CONFIG.CACHE_DIR, database_file_name + '.import.db')
+                logger.info("Received database file '%s' for import. Saving to cache: %s",
+                            database_file_name, database_path)
+                with open(database_path, 'wb') as f:
+                    while True:
+                        data = database_file.file.read(8192)
+                        if not data:
+                            break
+                        f.write(data)
 
-        if not database_path:
-            return {'result': 'error', 'message': 'No database specified for import'}
+            if not database_path:
+                return {'result': 'error', 'message': 'No database specified for import'}
 
-        db_check_msg = database.validate_database(database=database_path)
-        if db_check_msg == 'success':
-            threading.Thread(target=database.import_tautulli_db,
-                             kwargs={'database': database_path,
-                                     'method': method,
-                                     'backup': helpers.bool_true(backup)}).start()
-            return {'result': 'success',
-                    'message': 'Database import has started. Check the logs to monitor any problems.'}
-        else:
-            if database_file:
-                helpers.delete_file(database_path)
-            return {'result': 'error', 'message': db_check_msg}
+            db_check_msg = database.validate_database(database=database_path)
+            if db_check_msg == 'success':
+                threading.Thread(target=database.import_tautulli_db,
+                                 kwargs={'database': database_path,
+                                         'method': method,
+                                         'backup': helpers.bool_true(backup),
+                                         'claimed': True}).start()
+                started = True
+                return {'result': 'success',
+                        'message': 'Database import has started. Check the logs to monitor any problems.'}
+            else:
+                if database_file:
+                    helpers.delete_file(database_path)
+                return {'result': 'error', 'message': db_check_msg}
+        finally:
+            # Clear the flag when no import thread started
+            if not started:
+                database.set_is_importing(False)
 
     @cherrypy.expose
     @cherrypy.tools.allow(methods=['POST'])

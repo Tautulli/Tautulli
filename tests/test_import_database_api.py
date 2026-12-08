@@ -49,6 +49,8 @@ def test_api_import_database_passes_arguments_to_import(app_config, tmp_path, mo
         def start(self):
             pass
 
+    # FakeThread never runs the import, so nothing clears the import flag.
+    monkeypatch.setattr(webserve.database, "IS_IMPORTING", False)
     monkeypatch.setattr(webserve.database, "validate_database", lambda database=None: "success")
     monkeypatch.setattr(webserve.threading, "Thread", FakeThread)
 
@@ -64,3 +66,4 @@ def test_api_import_database_passes_arguments_to_import(app_config, tmp_path, mo
     assert target is webserve.database.import_tautulli_db
     assert kwargs["method"] == "overwrite"
     assert kwargs["backup"] is True
+    assert kwargs["claimed"] is True

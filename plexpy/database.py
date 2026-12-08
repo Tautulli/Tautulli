@@ -52,6 +52,7 @@ def _use_lock_free_reads():
     return _reads_lock_free
 
 IS_IMPORTING = False
+_import_lock = threading.Lock()
 
 # Bumped whenever session_history contents change, so expensive history
 # aggregates can be cached until the next write. A lost concurrent bump
@@ -107,6 +108,14 @@ def set_is_importing(value):
     IS_IMPORTING = value
 
 
+def claim_import():
+    with _import_lock:
+        if IS_IMPORTING:
+            return False
+        set_is_importing(True)
+        return True
+
+
 def validate_database(database=None):
     try:
         connection = sqlite3.connect(database, timeout=20)
@@ -130,13 +139,13 @@ def validate_database(database=None):
     return 'success'
 
 
-def import_tautulli_db(database=None, method=None, backup=False):
-    if IS_IMPORTING:
+def import_tautulli_db(database=None, method=None, backup=False, claimed=False):
+    # claimed means the caller already set the import flag with claim_import()
+    if not claimed and not claim_import():
         logger.warn("Tautulli Database :: Another Tautulli database is currently being imported. "
                     "Please wait until it is complete before importing another database.")
         return False
 
-    set_is_importing(True)
     try:
         db_validate = validate_database(database=database)
         if not db_validate == 'success':

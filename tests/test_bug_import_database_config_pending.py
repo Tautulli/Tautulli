@@ -21,6 +21,8 @@ def started(app_config, tmp_path, monkeypatch):
     (tmp_path / "cache").mkdir()
     monkeypatch.setattr(plexpy, "SIGNAL", None)
     monkeypatch.setattr(config_module, "IMPORT_THREAD", None)
+    # FakeThread never runs the import, so nothing clears the import flag.
+    monkeypatch.setattr(webserve.database, "IS_IMPORTING", False)
     monkeypatch.setattr(webserve.database, "validate_database", lambda database=None: "success")
     threads = []
 
