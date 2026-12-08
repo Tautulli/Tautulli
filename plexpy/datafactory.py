@@ -1141,8 +1141,8 @@ class DataFactory(object):
 
                 try:
                     query = "SELECT sh.platform, sh.started, " \
-                            "MAX(sh.started) AS last_watch, COUNT(sh.id) AS total_plays, SUM(sh.d) AS total_duration " \
-                            "FROM (SELECT id, platform, started, SUM(CASE WHEN stopped > 0 THEN (stopped - started) - " \
+                            "MAX(sh.started) AS last_watch, COUNT(DISTINCT sh.play) AS total_plays, SUM(sh.d) AS total_duration " \
+                            "FROM (SELECT id, %s AS play, platform, started, SUM(CASE WHEN stopped > 0 THEN (stopped - started) - " \
                             "       (CASE WHEN paused_counter IS NULL THEN 0 ELSE paused_counter END) ELSE 0 END) " \
                             "       AS d " \
                             "   FROM session_history " \
@@ -1150,7 +1150,7 @@ class DataFactory(object):
                             "   GROUP BY %s) AS sh " \
                             "GROUP BY sh.platform " \
                             "ORDER BY %s DESC, sh.started DESC " \
-                            "LIMIT %s OFFSET %s " % (where_timeframe[4:], where_id,
+                            "LIMIT %s OFFSET %s " % (group_by, where_timeframe[4:], where_id,
                                                      group_by if sort_type == 'total_plays' else 'session_history.id',
                                                      sort_type, stats_count, stats_start)
                     result = monitor_db.select(query, args=where_timeframe_args + where_id_args)
