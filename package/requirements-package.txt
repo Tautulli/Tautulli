@@ -1,4 +1,4 @@
-cryptography==50.0.2
+cryptography==51.0.1
 importlib-metadata==10.2.0
 importlib-resources==7.1.0
 pyinstaller==6.19.0
