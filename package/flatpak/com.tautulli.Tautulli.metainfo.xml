@@ -45,6 +45,46 @@
     <category>Network</category>
   </categories>
   <releases>
+    <release version="2.19.2" date="2026-12-07">
+      <url type="details">https://github.com/Tautulli/Tautulli/releases/tag/v2.19.2</url>
+      <description>
+        <p>Notifications</p>
+        <ul>
+          <li>Fix: Notifications not sending after being idle. (#2928)</li>
+          <li>Change: Only upload poster images to image hosting when required.</li>
+        </ul>
+        <p>Exporter</p>
+        <ul>
+          <li>Fix: Export Level 9 blocking fields it does not export.</li>
+          <li>Fix: User playlist export missing track and video fields.</li>
+        </ul>
+        <p>Graphs</p>
+        <ul>
+          <li>Fix: Incorrect platform, stream type and resolution durations when grouping is enabled.</li>
+        </ul>
+        <p>UI</p>
+        <ul>
+          <li>Fix: Most Active Platforms statistics card showing incorrect durations when grouping is enabled.</li>
+        </ul>
+        <p>API</p>
+        <ul>
+          <li>Fix: Various 500 errors and incorrect data returned when bad/unknown parameters are provided.</li>
+          <li>Fix: edit_user API command not updating friendly_name when it is the same as the username.</li>
+          <li>Fix: get_history API command with a comma separated list of guids returning incorrect results.</li>
+          <li>Fix: get_stream_data API command incorrectly returning current_session as as true for history items.</li>
+          <li>Fix: get_logs API command incorrectly applying sort order.</li>
+          <li>Fix: get_home_stats API command most_concurrent stats not filtering by user_id and section_id.</li>
+          <li>New: get_notification_log API command now accepts notifier_id and notify_action parameters.</li>
+          <li>New: get_newsletter_log API command now accepts newsletter_id and notify_action parameters.</li>
+          <li>Change: Prefer X-Api-Key to apikey query parameter when both are provided. (#2921) (Thanks @pkoenig10)</li>
+        </ul>
+        <p>Other</p>
+        <ul>
+          <li>Fix: Limit the /image routes to the images folder.</li>
+          <li>New: Wiki moved to https://docs.tautulli.com.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.19.1" date="2026-11-10">
       <url type="details">https://github.com/Tautulli/Tautulli/releases/tag/v2.19.1</url>
       <description>
@@ -100,9 +140,9 @@
           <li>Fix: Collections composite poster not showing on media info pages.</li>
           <li>Fix: Broken collections click through link to Plex Web on media info pages.</li>
           <li>Fix: Alert message for an expired Plex token not showing up.</li>
-          <li>Fix: Escape playlist titles in the Playlist tables. (CVE-2026-TBD) (Thanks @Cbdlll)</li>
-          <li>Fix: Escape media info fields in the Media Info tables. (CVE-2026-TBD) (Thanks @Cbdlll)</li>
-          <li>Fix: Escape subtitle language on the activity cards. (CVE-2026-TBD) (Thanks @Cbdlll)</li>
+          <li>Fix: Escape playlist titles in the Playlist tables. (GHSA-m47m-7q58-4587) (Thanks @Cbdlll)</li>
+          <li>Fix: Escape media info fields in the Media Info tables. (GHSA-24q3-6g6x-9xh9) (Thanks @Cbdlll)</li>
+          <li>Fix: Escape subtitle language on the activity cards. (GHSA-33vr-q476-8wgg) (Thanks @Cbdlll)</li>
           <li>New: Various UI fixes and improvements.</li>
           <li>New: Allow selecting multiple media types for recently added on the homepage. (#2733)</li>
           <li>New: Added ability to disable Tautulli login and only allow Plex OAuth login. (#2092)</li>
@@ -121,8 +161,8 @@
         <p>Other</p>
         <ul>
           <li>Fix: Some default settings were reset to disabled after completing the setup wizard.</li>
-          <li>Fix: SSRF in /pms_image_proxy via unrestricted external image URL handling. (CVE-2026-TBD) (Thanks @larlarua)</li>
-          <li>Fix: CSRF via State-Changing GET Endpoints Allows Administrative Actions. (CVE-2026-TBD) (Thanks @zaara2004)</li>
+          <li>Fix: SSRF in /pms_image_proxy via unrestricted external image URL handling. (GHSA-f6rp-qq52-rqpf) (Thanks @larlarua)</li>
+          <li>Fix: CSRF via State-Changing GET Endpoints Allows Administrative Actions. (GHSA-f72w-9gq8-623r) (Thanks @zaara2004)</li>
           <li>Fix: Generating self-signed SSL certificates not working.</li>
           <li>Fix: Changing admin HTTP password did not log out existing sessions. (#2868) (Thanks @spjoes)</li>
           <li>Fix: GIT_PATH command injection. (@SHAHID-XT)</li>
@@ -134,7 +174,7 @@
           <li>New: Improved Tautulli log messages to include full traceback for errors. (#2760)</li>
           <li>New: Refuse non-local clients when no password is set. This can be disabled by setting allow_public_no_password = 1 in the config file.</li>
           <li>New: Log IP address of failed login attempts. (#2092)</li>
-          <li>New: Generate a temporary random login password on new installs to access the setup wizard. (CVE-2026-TBD) (Thanks @SHAHID-XT)</li>
+          <li>New: Generate a temporary random login password on new installs to access the setup wizard. (GHSA-wf26-fcfp-8c3h) (Thanks @SHAHID-XT)</li>
           <li>New: Generate a temporary random login password on existing installs if no password is set.</li>
           <li>Change: Only allow X-Api-Key header for `/api` and `/auth/signin`.</li>
           <li>Removed: Drop support for arm/v6 Docker image.</li>
@@ -419,27 +459,6 @@
         <p>Other</p>
         <ul>
           <li>Change: Zip backup files to reduce file size.</li>
-        </ul>
-      </description>
-    </release>
-    <release version="2.16.0" date="2025-09-08">
-      <url type="details">https://github.com/Tautulli/Tautulli/releases/tag/v2.16.0</url>
-      <description>
-        <p>Important Note!</p>
-        <ul>
-          <li>Several security vulnerabilities have been identified in Tautulli versions &lt;=2.15.3. Users are strongly encouraged to update to the latest Tautulli version 2.16.x.</li>
-        </ul>
-        <p>UI</p>
-        <ul>
-          <li>Fix: Update poster click-through overlay to new Plex logo. (#2584) (Thanks @TheMeanCanEHdian)</li>
-        </ul>
-        <p>Other</p>
-        <ul>
-          <li>Fix: Race condition in image cache directory creation. (#2580) (Thanks @keithah)</li>
-          <li>Fix: Validate image path in /image endpoints. (CVE-2025-58760) (Thanks @d-xuan)</li>
-          <li>Fix: Validate image path in /pms_image_proxy endpoints. (CVE-2025-58761) (Thanks @d-xuan)</li>
-          <li>Fix: Validate image format in /pms_image_proxy endpoint. (CVE-2025-58762) (Thanks @d-xuan)</li>
-          <li>Fix: Don't run git command with shell. (CVE-2025-58763) (Thanks @d-xuan)</li>
         </ul>
       </description>
     </release>

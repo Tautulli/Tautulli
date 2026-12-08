@@ -1,5 +1,32 @@
 # Changelog
 
+## v2.19.2 (2026-12-07)
+
+* Notifications:
+  * Fix: Notifications not sending after being idle. (#2928)
+  * Change: Only upload poster images to image hosting when required.
+* Exporter:
+  * Fix: Export Level 9 blocking fields it does not export.
+  * Fix: User playlist export missing track and video fields.
+* Graphs:
+  * Fix: Incorrect platform, stream type and resolution durations when grouping is enabled.
+* UI:
+  * Fix: Most Active Platforms statistics card showing incorrect durations when grouping is enabled.
+* API:
+  * Fix: Various 500 errors and incorrect data returned when bad/unknown parameters are provided.
+  * Fix: edit_user API command not updating friendly_name when it is the same as the username.
+  * Fix: get_history API command with a comma separated list of guids returning incorrect results.
+  * Fix: get_stream_data API command incorrectly returning current_session as as true for history items.
+  * Fix: get_logs API command incorrectly applying sort order.
+  * Fix: get_home_stats API command most_concurrent stats not filtering by user_id and section_id.
+  * New: get_notification_log API command now accepts notifier_id and notify_action parameters.
+  * New: get_newsletter_log API command now accepts newsletter_id and notify_action parameters.
+  * Change: Prefer X-Api-Key to apikey query parameter when both are provided. (#2921) (Thanks @pkoenig10)
+* Other:
+  * Fix: Limit the /image routes to the images folder.
+  * New: Wiki moved to https://docs.tautulli.com.
+
+
 ## v2.19.1 (2026-11-10)
 
 * Other:
@@ -39,9 +66,9 @@
   * Fix: Collections composite poster not showing on media info pages.
   * Fix: Broken collections click through link to Plex Web on media info pages.
   * Fix: Alert message for an expired Plex token not showing up.
-  * Fix: Escape playlist titles in the Playlist tables. (CVE-2026-TBD) (Thanks @Cbdlll)
-  * Fix: Escape media info fields in the Media Info tables. (CVE-2026-TBD) (Thanks @Cbdlll)
-  * Fix: Escape subtitle language on the activity cards. (CVE-2026-TBD) (Thanks @Cbdlll)
+  * Fix: Escape playlist titles in the Playlist tables. (GHSA-m47m-7q58-4587) (Thanks @Cbdlll)
+  * Fix: Escape media info fields in the Media Info tables. (GHSA-24q3-6g6x-9xh9) (Thanks @Cbdlll)
+  * Fix: Escape subtitle language on the activity cards. (GHSA-33vr-q476-8wgg) (Thanks @Cbdlll)
   * New: Various UI fixes and improvements.
   * New: Allow selecting multiple media types for recently added on the homepage. (#2733)
   * New: Added ability to disable Tautulli login and only allow Plex OAuth login. (#2092)
@@ -56,8 +83,8 @@
   * New: get_recently_added API command now accepts a comma separated list of media types.
 * Other:
   * Fix: Some default settings were reset to disabled after completing the setup wizard.
-  * Fix: SSRF in /pms_image_proxy via unrestricted external image URL handling. (CVE-2026-TBD) (Thanks @larlarua)
-  * Fix: CSRF via State-Changing GET Endpoints Allows Administrative Actions. (CVE-2026-TBD) (Thanks @zaara2004)
+  * Fix: SSRF in /pms_image_proxy via unrestricted external image URL handling. (GHSA-f6rp-qq52-rqpf) (Thanks @larlarua)
+  * Fix: CSRF via State-Changing GET Endpoints Allows Administrative Actions. (GHSA-f72w-9gq8-623r) (Thanks @zaara2004)
   * Fix: Generating self-signed SSL certificates not working.
   * Fix: Changing admin HTTP password did not log out existing sessions. (#2868) (Thanks @spjoes)
   * Fix: GIT_PATH command injection. (@SHAHID-XT)
@@ -69,7 +96,7 @@
   * New: Improved Tautulli log messages to include full traceback for errors. (#2760)
   * New: Refuse non-local clients when no password is set. This can be disabled by setting allow_public_no_password = 1 in the config file.
   * New: Log IP address of failed login attempts. (#2092)
-  * New: Generate a temporary random login password on new installs to access the setup wizard. (CVE-2026-TBD) (Thanks @SHAHID-XT)
+  * New: Generate a temporary random login password on new installs to access the setup wizard. (GHSA-wf26-fcfp-8c3h) (Thanks @SHAHID-XT)
   * New: Generate a temporary random login password on existing installs if no password is set.
   * Change: Only allow X-Api-Key header for `/api` and `/auth/signin`.
   * Removed: Drop support for arm/v6 Docker image.
