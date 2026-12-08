@@ -15,5 +15,11 @@
 #  You should have received a copy of the GNU General Public License
 #  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
 
+MAJOR_VERSION = 2
+MINOR_VERSION = 19
+PATCH_VERSION = 2
+__short_version__ = f"{MAJOR_VERSION}.{MINOR_VERSION}"
+__version__ = f"{__short_version__}.{PATCH_VERSION}"
+
 PLEXPY_BRANCH = "master"
-PLEXPY_RELEASE_VERSION = "v2.19.2"
+PLEXPY_RELEASE_VERSION = f"v{__version__}"
