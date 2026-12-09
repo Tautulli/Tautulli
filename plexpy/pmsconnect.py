@@ -63,6 +63,34 @@ _PARENT_METADATA_TTL = 300  # seconds
 _PARENT_METADATA_CACHE_MAX = 512
 
 
+def _get_provider_ratings(item):
+    """Read the item's provider ratings, preferring Rating elements over legacy attributes."""
+    entries = [(node.getAttribute('image'), node.getAttribute('type'), node.getAttribute('value'))
+               for node in item.childNodes if node.nodeName == 'Rating']
+    entries.extend((
+        (item.getAttribute('ratingImage'), 'critic', item.getAttribute('rating')),
+        (item.getAttribute('audienceRatingImage'), 'audience', item.getAttribute('audienceRating')),
+    ))
+
+    ratings = {}
+    for image, rating_type, raw_value in entries:
+        if image.startswith('imdb://'):
+            key = 'imdb_rating'
+        elif image.startswith('rottentomatoes://') and rating_type in ('critic', 'audience'):
+            key = 'rotten_tomatoes_{}_rating'.format(rating_type)
+        else:
+            continue
+
+        try:
+            value = float(raw_value)
+        except ValueError:
+            continue
+        if 0 <= value <= 10 and key not in ratings:
+            ratings[key] = value if key == 'imdb_rating' else helpers.get_percent(value, 10)
+
+    return ratings
+
+
 class PmsConnect(object):
     """
     Retrieve data from Plex Server
@@ -1572,6 +1600,9 @@ class PmsConnect(object):
         else:
             return metadata
 
+        if metadata_type in ('movie', 'show', 'season', 'episode'):
+            metadata.update(_get_provider_ratings(metadata_main))
+
         # Get additional metadata EPG provider
         epg_metadata = None
         if not epg_key and metadata['live']:
@@ -2307,6 +2338,7 @@ class PmsConnect(object):
                                 'extra_type': helpers.get_xml_attr(session, 'extraType'),
                                 'sub_type': helpers.get_xml_attr(session, 'subtype')
                                 }
+            metadata_details.update(_get_provider_ratings(session))
         else:
             channel_stream = 0
 
