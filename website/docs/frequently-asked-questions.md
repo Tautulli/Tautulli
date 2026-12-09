@@ -108,7 +108,7 @@ sidebar_position: 6
 
 ---
 
-### General
+<h2>General</h2>
 
 #### <a id="general-q2">Q:</a> I am receiving some weird datatable warnings.
 **A:** Most datatable warnings can be solved by doing a force refresh in your browser (<kbd>CTRL</kbd>+<kbd>F5</kbd> or <kbd>OPTION</kbd>+<kbd>Reload</kbd> on Mac/Safari). If that doesn't work, try clearing your browser's cache.
@@ -366,7 +366,7 @@ If you are unable to check the Tautulli settings page, the follow are the defaul
 
 ---
 
-### Activity and History Logging
+<h2>Activity and History Logging</h2>
 
 #### <a id="history-q2">Q:</a> What is the grey progress bar under the current activity?
 **A:** The yellow progress bar is the current stream progress, and the grey bar is the current transcoder progress (not the available buffer on the client device).
@@ -458,7 +458,7 @@ For more information on this, and several potential solutions to fixing the conn
 
 ---
 
-### Live TV
+<h2>Live TV</h2>
 
 #### <a id="livetv-library">Q:</a> Why do I suddenly have a "Live TV" library?
 **A:** This "fake" library is used to collect all the Live TV history together. If you don't want to see this then you can go to the Libraries page, click on the "Edit Mode" button, delete the library, and it will not reappear again. If in the future you want to re-enable the library, then you will need to [undelete](#general-q12) the library (`section_id=999999`). Note that, just like any other library, deleting the Live TV library will prevent history from being recorded while it is deleted.
@@ -480,7 +480,7 @@ For more information on this, and several potential solutions to fixing the conn
 
 ---
 
-### Notifications
+<h2>Notifications</h2>
 
 #### <a id="notifications-q1">Q:</a> I can't get Notifications working! Is there a magic trick?
 **A:** To be honest: Yes. To be very honest: No. You probably forgot to enable any triggers for your notification agents. If they show with a gray bell in the list then they have no active triggers. Click on the gray bell icon next to the Notification Agent, go to the Triggers tab, and enable any desired triggers for that agent. After you checked at least one trigger and clicked on Save the bell turns satisfying orange-ish.
@@ -532,7 +532,7 @@ Examples:
 
 ---
 
-### Newsletters
+<h2>Newsletters</h2>
 
 #### <a id="newsletter-recently-added-library">Q:</a> I enabled a library but it's not showing in the newsletter!
 **A:** Newsletters use Plex's Recently Added list in order to generate the content for the Newsletter, as such if the Visibility setting in the libraries Advanced settings *in Plex* excludes the library from the home screen, then it won't show in the Newsletter.
@@ -567,7 +567,7 @@ You can view all the raw JSON data available to be used in the newsletter templa
 
 ---
 
-### Windows
+<h2>Windows</h2>
 
 #### <a id="windows-q2">Q:</a> Tautulli keeps telling me "You're running an unknown version of Tautulli."
 **A:** You most likely forgot the following step when installing Git for  Windows. Run the Git installer again, making sure you include the step below.
@@ -591,7 +591,7 @@ python "C:\path\to\tautulli\Tautulli.py"
 
 ---
 
-### OSX
+<h2>OSX</h2>
 
 #### <a id="osx-q1">Q:</a> When trying to update, the logs say "Agreeing to the Xcode/iOS license requires admin privileges, please re-run as root via sudo."
 **A:** Run the following command in the terminal (according to this [Stackoverflow answer](http://stackoverflow.com/a/26772631)):
@@ -605,7 +605,7 @@ sudo xcode-select --install
 
 ---
 
-### QNAP
+<h2>QNAP</h2>
 
 #### <a id="qnap-q1">Q:</a> How do I set the Plex Logs Folder on QNAP?
 **A:** When running a Plex Media Server on a QNAP, Plex writes logs into a non-shared location with the `/share/.qpkg` path. Tautulli cannot be pointed to this location and you need to create a symbolic link.
@@ -631,7 +631,7 @@ sudo xcode-select --install
 
 ---
 
-### Snap
+<h2>Snap</h2>
 
 #### <a id="snap-mounts">Q:</a> How do I allow Tautulli to access `/media` and `/mnt` locations?
 **A:** Tautulli cannot access locations under `/media` and `/mnt` by default and must be enabled manually. Run the following command to enable access:
