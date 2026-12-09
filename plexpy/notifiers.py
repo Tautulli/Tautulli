@@ -1154,9 +1154,9 @@ class DISCORD(Notifier):
     Discord Notifications
     """
     NAME = 'Discord'
-    _RATINGS = (('imdb_rating', 'IMDb', '/10'),
-                ('rotten_tomatoes_critic_rating', 'Rotten Tomatoes Critic', '%'),
-                ('rotten_tomatoes_audience_rating', 'Rotten Tomatoes Audience', '%'))
+    _RATINGS = (('imdb_rating', 'IMDb', '⭐ IMDb', '/10'),
+                ('rotten_tomatoes_critic_rating', 'Rotten Tomatoes Critic', '🍅', '%'),
+                ('rotten_tomatoes_audience_rating', 'Rotten Tomatoes Audience', '🍿', '%'))
     _DEFAULT_CONFIG = {'hook': '',
                        'username': '',
                        'avatar_url': '',
@@ -1168,9 +1168,6 @@ class DISCORD(Notifier):
                        'incl_imdb_rating': 0,
                        'incl_rotten_tomatoes_critic_rating': 0,
                        'incl_rotten_tomatoes_audience_rating': 0,
-                       'imdb_rating_icon': '⭐ IMDb',
-                       'rotten_tomatoes_critic_rating_icon': '🍅',
-                       'rotten_tomatoes_audience_rating_icon': '🍿',
                        'incl_thumbnail': 0,
                        'incl_pmslink': 0,
                        'movie_provider': '',
@@ -1240,11 +1237,9 @@ class DISCORD(Notifier):
 
             fields = []
             ratings = []
-            for parameter, _, suffix in self._RATINGS:
+            for parameter, _, icon, suffix in self._RATINGS:
                 score = pretty_metadata.parameters.get(parameter)
                 if self.config['incl_' + parameter] and score not in (None, ''):
-                    icon_key = parameter + '_icon'
-                    icon = self.config[icon_key] or self._DEFAULT_CONFIG[icon_key]
                     ratings.append('{} **{}{}**'.format(icon, score, suffix))
             if ratings:
                 fields.append({'name': 'Ratings', 'value': '  ·  '.join(ratings)})
@@ -1272,23 +1267,14 @@ class DISCORD(Notifier):
             return self.make_request(self.config['hook'], params=params, json=data)
 
     def _return_config_options(self):
-        rating_options = []
-        for parameter, label, _ in self._RATINGS:
-            include_key = 'incl_' + parameter
-            icon_key = parameter + '_icon'
-            rating_options.extend([
-                {'label': 'Include {} Rating'.format(label),
-                 'value': self.config[include_key],
-                 'name': 'discord_' + include_key,
-                 'description': 'Show this score on the info card when available from Plex.',
-                 'input_type': 'checkbox'},
-                {'label': '{} Rating Icon'.format(label),
-                 'value': self.config[icon_key],
-                 'name': 'discord_' + icon_key,
-                 'description': 'Use an emoji or a custom server emoji (&lt;:name:id&gt;). '
-                                'Leave blank for the default.',
-                 'input_type': 'text'}
-            ])
+        rating_options = [
+            {'label': 'Include {} Rating'.format(label),
+             'value': self.config['incl_' + parameter],
+             'name': 'discord_incl_' + parameter,
+             'description': 'Show this score on the info card when available from Plex.',
+             'input_type': 'checkbox'}
+            for parameter, label, _, _ in self._RATINGS
+        ]
 
         config_option = [{'label': 'Discord Webhook URL',
                           'value': self.config['hook'],

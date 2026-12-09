@@ -15,6 +15,9 @@ RATINGS = """
     <Rating image="themoviedb://image.rating" type="audience" value="8.4"/>
 """
 RATING_PARAMETERS = ('imdb_rating', 'rotten_tomatoes_critic_rating', 'rotten_tomatoes_audience_rating')
+RATING_TEXT = ('{IMDb <imdb_rating>/10} '
+               '{🍅 <rotten_tomatoes_critic_rating>%} '
+               '{🍿 <rotten_tomatoes_audience_rating>%}')
 
 
 class NotificationRatingsTest(unittest.TestCase):
@@ -43,13 +46,24 @@ class NotificationRatingsTest(unittest.TestCase):
         embed = request.call_args.kwargs['json']['embeds'][0]
         return {field['name']: field['value'] for field in embed['fields']}
 
-    def test_provider_scores_in_templates_and_card(self):
+    def test_provider_scores_in_notification_text(self):
         params = self.movie_parameters('audienceRatingImage="imdb://image.rating" audienceRating="5"', RATINGS)
-        template = '{IMDb <imdb_rating>/10} {🍅 <rotten_tomatoes_critic_rating>%} {🍿 <rotten_tomatoes_audience_rating>%}'
-        _, body, _ = notification_handler.build_notify_text(
-            body=template, notify_action='on_created', parameters=params, agent_id=notifiers.AGENT_IDS['discord'])
-        self.assertEqual(body, 'IMDb 8.6/10 🍅 97% 🍿 96%')
+        for agent in ('email', 'discord', 'slack', 'telegram'):
+            with self.subTest(agent=agent):
+                _, body, _ = notification_handler.build_notify_text(
+                    body=RATING_TEXT, notify_action='on_created', parameters=params, agent_id=notifiers.AGENT_IDS[agent])
+                self.assertEqual(body, 'IMDb 8.6/10 🍅 97% 🍿 96%')
 
+    def test_template_hides_missing_labels_and_keeps_zero(self):
+        params = self.movie_parameters(children='''
+            <Rating image="rottentomatoes://image.rating.rotten" type="critic" value="0"/>
+        ''')
+        _, body, _ = notification_handler.build_notify_text(
+            body=RATING_TEXT, notify_action='on_created', parameters=params, agent_id=notifiers.AGENT_IDS['email'])
+        self.assertEqual(body.strip(), '🍅 0%')
+
+    def test_provider_scores_in_card(self):
+        params = self.movie_parameters(children=RATINGS)
         options = {'incl_' + name: 1 for name in RATING_PARAMETERS}
         fields = self.discord_fields(params, **options)
         self.assertIn('View Details', fields)
@@ -78,9 +92,8 @@ class NotificationRatingsTest(unittest.TestCase):
         options = {'incl_' + name: 1 for name in RATING_PARAMETERS}
         self.assertNotIn('Ratings', self.discord_fields(params, **options))
 
-    def test_card_toggles_icons_and_zero(self):
+    def test_card_shows_only_selected_scores_including_zero(self):
         params = self.movie_parameters(children=RATINGS.replace('value="9.6"', 'value="0"'))
         self.assertNotIn('Ratings', self.discord_fields(params))
-        fields = self.discord_fields(params, incl_rotten_tomatoes_audience_rating=1,
-                                     rotten_tomatoes_audience_rating_icon='<:popcorn:123456789>')
-        self.assertEqual(fields['Ratings'], '<:popcorn:123456789> **0%**')
+        fields = self.discord_fields(params, incl_rotten_tomatoes_audience_rating=1)
+        self.assertEqual(fields['Ratings'], '🍿 **0%**')
