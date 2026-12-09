@@ -4,6 +4,8 @@ sidebar_label: Debugging
 sidebar_position: 5
 ---
 
+# Debugging Tautulli
+
 This page guides you through some common debugging steps to verify the information in Tautulli.
 
 ## Activity

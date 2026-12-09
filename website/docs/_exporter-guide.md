@@ -1,33 +1,10 @@
 ---
 title: Exporter Guide
+sidebar_label: Exporter Guide
 sidebar_position: 11
 ---
 
-## Contents
-
-- [Introduction](#introduction)
-- [File Formats](#file-formats)
-  - [Export Individual Files](#export-individual-files)
-- [Metadata and Media Info Exports](#metadata-and-media-info-exports)
-  - [Metadata and Media Info Export Levels](#metadata-and-media-info-export-levels)
-  - [Custom Fields](#custom-fields)
-- [Resource Exports](#resource-exports)
-  - [Resource Export Levels](#resource-export-levels)
-- [Media Type Fields](#media-type-fields)
-  - [Movies](#movies)
-  - [Shows](#shows)
-  - [Seasons](#seasons)
-  - [Episodes](#episodes)
-  - [Artists](#artists)
-  - [Albums](#albums)
-  - [Tracks](#tracks)
-  - [Photo Albums](#photo-albums)
-  - [Photos](#photos)
-  - [Clips](#clips)
-  - [Collections](#collections)
-  - [Playlists](#playlists)
-
----
+# Exporter Guide
 
 ## Introduction
 
@@ -126,35 +103,35 @@ When downloading an export from the [metadata exports table](./images/exporter_t
 
 ### Resource Export Levels
 
-| Poster and Cover Image Export Level | Name | Description | 
+| Poster and Cover Image Export Level | Name | Description |
 | :---: | --- | --- |
 | **Level 0** | None / Custom | No poster/cover images will be exported. Specific posters/covers can be exported by adding `thumbFile` to the custom metadata fields. |
-| **Level 1** | Uploaded and Selected Posters and Covers Only | Only custom poster/cover images which have been uploaded manually and are currently selected as the active poster/cover.
-| **Level 2** | Selected and Locked Posters and Covers Only | Only currently selected poster/cover images which have been changed from the default poster/cover.
+| **Level 1** | Uploaded and Selected Posters and Covers Only | Only custom poster/cover images which have been uploaded manually and are currently selected as the active poster/cover. |
+| **Level 2** | Selected and Locked Posters and Covers Only | Only currently selected poster/cover images which have been changed from the default poster/cover. |
 | **Level 9** | All Selected Posters and Covers | All poster/cover images for the supported media types. |
 
-| Background Artwork Image Export Level |  Name | Description | 
+| Background Artwork Image Export Level | Name | Description |
 | :---: | --- | --- |
 | **Level 0** | None / Custom | No background artwork images will be exported. Specific background art can be exported by adding `artFile` to the custom metadata fields. |
 | **Level 1** | Uploaded and Selected Artwork Only | Only custom background artwork images which have been uploaded manually and are currently selected as the active artwork. |
 | **Level 2** | Selected and Locked Artwork Only | Only currently selected background artwork images which have been changed from the default artwork. |
 | **Level 9** | All Selected Artwork | All background artwork images for the supported media types. |
 
-| Logo Image Export Level |  Name | Description | 
+| Logo Image Export Level | Name | Description |
 | :---: | --- | --- |
 | **Level 0** | None / Custom | No logo images will be exported. Specific logos can be exported by adding `logoFile` to the custom metadata fields. |
 | **Level 1** | Uploaded and Selected Logos Only | Only custom logo images which have been uploaded manually and are currently selected as the active artwork. |
 | **Level 2** | Selected and Locked Logos Only | Only currently selected logo images which have been changed from the default logo. |
 | **Level 9** | All Selected Logos | All logo images for the supported media types. |
 
-| Square Art Image Export Level |  Name | Description | 
+| Square Art Image Export Level | Name | Description |
 | :---: | --- | --- |
 | **Level 0** | None / Custom | No square art images will be exported. Specific square art can be exported by adding `squareArtFile` to the custom metadata fields. |
 | **Level 1** | Uploaded and Selected Square Art Only | Only custom square art images which have been uploaded manually and are currently selected as the active artwork. |
 | **Level 2** | Selected and Locked Square Art Only | Only currently selected square art images which have been changed from the default square art. |
 | **Level 9** | All Selected Square Art | All square art images for the supported media types. |
 
-| Theme Music Export Level |  Name | Description | 
+| Theme Music Export Level | Name | Description |
 | :---: | --- | --- |
 | **Level 0** | None / Custom | No theme music will be exported. Specific theme music can be exported by adding `themeFile` to the custom metadata fields. |
 | **Level 1** | Uploaded and Selected Themes Only | Only custom theme music which has been uploaded manually and is currently selected as the active theme music. |

@@ -1,7 +1,12 @@
 ---
 title: 3rd Party APIs Guide
+sidebar_label: 3rd Party APIs
 sidebar_position: 10
 ---
+
+# 3rd Party APIs Guide
+
+Tautulli can use third-party APIs for some features, such as image hosting for notification posters. Follow the instructions for each service below.
 
 ## Imgur
 

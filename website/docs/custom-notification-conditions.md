@@ -1,7 +1,10 @@
 ---
 title: Custom Notification Conditions
+sidebar_label: Notification Conditions
 sidebar_position: 8
 ---
+
+# Custom Notification Conditions
 
 ## Overview
 
@@ -55,7 +58,7 @@ Conditions apply to the entire notification agent, this means that if you want t
 
 ### ⚠️ Available properties
 
-Note: Not all properties apply to all triggers!
+**Note:** Not all properties apply to all triggers!
 
 If you open the list of parameter descriptions the sections will tell you when the properties are available for conditions, but there is nothing in the interface that will prevent you from setting things up incorrectly!
 

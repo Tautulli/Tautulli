@@ -1,18 +1,22 @@
 ---
 title: Asking for Support
+sidebar_label: Asking for Support
 sidebar_position: 4
 ---
 
-## Before asking for support, make sure you try these things first
-* Make sure you have updated to the latest version. 
+# Asking for Support
+
+## Before Asking for Support
+
+Before asking for support, make sure you try these things first:
+
+* Make sure you have updated to the latest version.
 * ["Have you tried turning it off and on again?"](https://www.youtube.com/watch?v=nn2FB1P_Mn8)
 * Analyzing your logs, you just might find the solution yourself!
-* **Search** the [Documentation](./index.md), 
-[Installation Guides](./installation.md), and 
-[FAQs](./frequently-asked-questions.md).
-* If you have questions, feel free to ask them on [Discord](https://tautulli.com/discord) or [Reddit](https://www.reddit.com/r/Tautulli). Please include a link to your logs. See [How can I share my logs?](#how-can-i-share-my-logs) for more details. 
+* **Search** the [Documentation](./index.md), [Installation Guides](./installation.md), and [FAQs](./frequently-asked-questions.md).
+* If you have questions, feel free to ask them on [Discord](https://tautulli.com/discord) or [Reddit](https://www.reddit.com/r/Tautulli). Please include a link to your logs. See [How can I share my logs?](#how-can-i-share-my-logs) for more details.
 
-## What should I include when asking for support?
+## What Should I Include When Asking for Support?
 
 When you contact support saying something like "it doesn't work" leaves little to go on to figure out what is wrong for you. When contacting support try to include information such as the following:
 
@@ -32,7 +36,7 @@ When you only provide something like "it doesn't work" think of it like going to
 
 ## How can I share my logs?
 
-First you will need to download your logs by opening the web interface.  
+First you will need to download your logs by opening the web interface.
 
 1. Go to the **Settings menu** (Gear Icon, top right) and click **View Logs**.
 1. Click the <kbd>Download logs</kbd> button on the _Tautulli Logs_ tab to save a copy of the `tautulli.log` file.
@@ -48,7 +52,8 @@ If Tautulli is unable to start, the following lists the default log file locatio
 * Docker: `<path-to-data>/logs/tautulli.log` where `<path-to-data>` is the folder from your bind volume mount
 * Git or zip based installation: `<install-directory>/logs/tautulli.log` where `<install-directory>` is the folder where you cloned the git repository or extracted the zip file
 
-### Notes: 
+### Notes
+
 * Upload the **entire** log file. Only uploading what you think is important just makes the process of figuring out what is wrong take longer.
 * Not seeing any errors is just as useful as seeing errors. It could indicate that something _isn't_ happening, that should be happening.
 * Do not clear your logs unless asked to.

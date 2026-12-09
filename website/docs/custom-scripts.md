@@ -1,9 +1,14 @@
 ---
 title: Custom Scripts
+sidebar_label: Custom Scripts
 sidebar_position: 9
 ---
 
-## How to Download Scripts from Github
+# Custom Scripts
+
+Tautulli can run custom scripts when notifications are sent. This page covers downloading scripts, setting them up in Tautulli, the environment variables they receive, and running them manually on Windows.
+
+## How to Download Scripts from GitHub
 
 Click on the <kbd>Raw</kbd> button on the script page to get the actual script file, then use File > Save As.. to save the script.
 
@@ -76,7 +81,7 @@ Tautulli will pass the following environment variables to the script.
 
 ## Windows Script Guide
 
-**Note**: These instructions only apply if you are running a Python script.
+**Note:** These instructions only apply if you are running a Python script.
 
 
 ### How to Install Python
@@ -122,10 +127,9 @@ python "<path to script file>" --additional arguments
 
 ## List of User Created Scripts
 
-### Visit the [JBOPS GitHub Repository](https://github.com/blacktwin/JBOPS) for more up-to-date scripts created by @Blacktwin.
+Visit the [JBOPS GitHub Repository](https://github.com/blacktwin/JBOPS) for more up-to-date scripts created by @Blacktwin.
 
-
-### Tautulli Scripts:
+### Tautulli Scripts
 
 | Description | Language | Author |
 | --- | --- | --- |
@@ -151,7 +155,7 @@ python "<path to script file>" --additional arguments
 | [Notification script for Facebook Groups](https://gist.github.com/spuniun/56624e1464c621c91e52f88e03321582) | Python | [spuniun](https://github.com/spuniun) |
 
 
-### Other Plex Scripts:
+### Other Plex Scripts
 
 | Description | Language | Author |
 | --- | --- | --- |

@@ -1,13 +1,18 @@
 ---
 title: Installation
+sidebar_label: Installation
 sidebar_position: 2
 ---
+
+# Installation
+
+Tautulli can be installed in many ways depending on your platform. Choose the instructions that match your setup.
 
 ## Windows
 
 Download and run the latest Windows `.exe` installer from the [GitHub Releases page](https://github.com/Tautulli/Tautulli/releases/latest).
 
-* Note: The `.exe` installer requires Windows 10 or newer. For Windows 8.1 please use the alternate installation instructions below with Python 3.12.
+**Note:** The `.exe` installer requires Windows 10 or newer. For Windows 8.1 please use the alternate installation instructions below with Python 3.12.
 
 Tautulli is also available via the [Windows Package Manager](https://winget.run/).
 
@@ -47,7 +52,7 @@ Tautulli is also available via the [Windows Package Manager](https://winget.run/
 
 Download and run the latest macOS `.pkg` installer from the [GitHub Releases page](https://github.com/Tautulli/Tautulli/releases/latest).
 
-* Note: Download the `arm64` `.pkg` for Apple silicon Macs or the `x86_64` `.pkg` for Intel Macs. The `x86_64` installer requires macOS 10.15 (Catalina) or newer. For macOS 10.14 (Mojave) and older please use the alternate installation instructions below.
+**Note:** Download the `arm64` `.pkg` for Apple silicon Macs or the `x86_64` `.pkg` for Intel Macs. The `x86_64` installer requires macOS 10.15 (Catalina) or newer. For macOS 10.14 (Mojave) and older please use the alternate installation instructions below.
 
 Tautulli is also available via [Homebrew](https://brew.sh/).
 
@@ -107,10 +112,7 @@ Tautulli will be installed to `/opt/Tautulli`.
 1. Start Tautulli: `sudo systemctl start tautulli.service`
 1. Tautulli will be loaded in your browser or listening on http://localhost:8181
 
-#### Note:
-
-* Refer to the instructions in the service file to run Tautulli using a different user or move your Tautulli data to a different location:
-  * https://github.com/Tautulli/Tautulli/blob/master/init-scripts/init.systemd
+**Note:** Refer to the instructions in the [service file](https://github.com/Tautulli/Tautulli/blob/master/init-scripts/init.systemd) to run Tautulli using a different user or move your Tautulli data to a different location.
 </details>
 
 
@@ -129,11 +131,7 @@ Tautulli will be installed to `/usr/local/share/Tautulli`.
 1. Start Tautulli: `service tautulli start`
 1. Tautulli will be loaded in your browser or listening on http://localhost:8181
 
-#### Note:
-
-* Refer to the instructions in the service file to run Tautulli using a different user or move your Tautulli data to a different location:
-  * https://github.com/Tautulli/Tautulli/blob/master/init-scripts/init.freebsd
-
+**Note:** Refer to the instructions in the [service file](https://github.com/Tautulli/Tautulli/blob/master/init-scripts/init.freebsd) to run Tautulli using a different user or move your Tautulli data to a different location.
 
 ## Docker
 
@@ -213,7 +211,7 @@ So `-p 8181:8181` would expose port `8181` from inside the container to be acces
 | `-e PGID=<gid>` | Group ID (see below) | Optional |
 | `-e TZ=<timezone>` | Lookup `TZ` value [here](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) (e.g. America/Toronto) | Required |
 
-### User / Group Identifiers:
+### User / Group Identifiers
 
 When using data volumes (`-v` flags) permissions issues can arise between the host OS and the container. To avoid this issue you can specify the user `PUID` and group `PGID`. Ensure the data volume directory on the host is owned by the same user you specify.
 
@@ -292,26 +290,15 @@ If your container doesn't immediately run, launch it from the Docker window and 
 
 * See [here](https://mariushosting.com/synology-how-to-update-docker-image/) for instructions on updating a Docker container on Synology.
 
----
+## Third-party Packages
 
-### The packages below are created and maintained by a third party. For support, please contact the creator.
+The packages below are created and maintained by a third party. For support, please contact the creator.
 
-## Western Digital
-
-You can install Tautulli on Western Digital devices using the [WD package by Tfl](https://community.wd.com/t/package-tautulli-plexpy-adds-monitoring-analytics-and-notifications-for-your-plex-server/217773).
-
-
-## QNAP
-
-You can install Tautulli on QNAP devices using the `.qpkg` by QNAP_Stephane:
-* [QNAP Club](https://qnapclub.eu/en/qpkg/557)
-
-
-## ArchLinux
-
-You can install Tautulli on ArchLinux using the [AUR package by fryfrog/Sonic-Y3k](https://aur.archlinux.org/packages/tautulli/).
-
----
+| Platform | Package |
+| :--- | :--- |
+| Western Digital | [WD package by Tfl](https://community.wd.com/t/package-tautulli-plexpy-adds-monitoring-analytics-and-notifications-for-your-plex-server/217773) |
+| QNAP | [`.qpkg` by QNAP_Stephane](https://qnapclub.eu/en/qpkg/557) (QNAP Club) |
+| ArchLinux | [AUR package by fryfrog/Sonic-Y3k](https://aur.archlinux.org/packages/tautulli/) |
 
 ## Tautulli Login
 

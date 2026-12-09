@@ -1,7 +1,10 @@
 ---
 title: Frequently Asked Questions
+sidebar_label: FAQ
 sidebar_position: 6
 ---
+
+# Frequently Asked Questions
 
 **If you can't find a solution here, please ask on [Discord](https://discord.gg/tQcWEUp). Don't post questions on the GitHub issues tracker.**
 
@@ -116,7 +119,7 @@ sidebar_position: 6
 2. Open the Tautulli `config.ini` file with your preferred text editor.
 3. Search for `http_username` and `http_password` and the values after the equal signs are the username and password. You can also delete both lines from the file to disable authentication.
 
-_Note: If your password is encrypted in the config file, you will have to delete the entire line to disable authentication and reset your password in the Tautulli settings. Without a password, Tautulli only accepts connections from your local network._
+**Note:** If your password is encrypted in the config file, you will have to delete the entire line to disable authentication and reset your password in the Tautulli settings. Without a password, Tautulli only accepts connections from your local network.
 
 If you never set a password, Tautulli v2.19.0 and newer generates a temporary random password. Refer to the [Tautulli Login](./installation.md#tautulli-login) instructions to find it in the Tautulli logs.
 
@@ -124,7 +127,7 @@ If you never set a password, Tautulli v2.19.0 and newer generates a temporary ra
 **A:** Shut down Tautulli and open the Tautulli `config.ini` file with your preferred text editor, search for the lines that begin with `http_host`, `http_port`, and `http_root` and remove the entire line. You should also remove the line for `enable_https` from the file. After you have removed these lines from `config.ini`, go ahead and start Tautulli. It will listen on the default IP address and port (`http://localhost:8181`).
 
 #### <a id="general-q5">Q:</a> Tautulli is not updating, it just goes back to the homepage without updating.
-**A:** When you try you Tautulli and you get the message "A newer version (vX.Y.ZZ) is available", but updating doesn't actually update Tautulli there are two ways you can solve the problem, depending on how you installed Tautulli.
+**A:** When you try to update Tautulli and you get the message "A newer version (vX.Y.ZZ) is available", but updating doesn't actually update Tautulli there are two ways you can solve the problem, depending on how you installed Tautulli.
 
 ##### Git based installation
 
@@ -240,7 +243,7 @@ Go to the Libraries page and click on the "Edit mode" button. Deleted libraries 
 #### <a id="general-q16">Q:</a> Tautulli says "There was an error communicating with your Plex Server", and the logs say "Status code 401".
 **A:** Go into the Tautulli Settings > Plex Media Server and fetch a new Plex.tv token.
 
-#### <a id="general-q17">Q:</a> Tautulli can't connect to my Plex server locally with "Use Secure Connection" checked.
+#### <a id="general-q17">Q:</a> I can't connect to my Plex server with "Use Secure Connection" checked.
 **A:** First check that you can access your server locally with SSL. Open your Tautulli settings, go to the Plex Media Server section and copy the "Plex Server URL" URL into a new browser tab to attempt to load your server's interface directly.
 
 If you cannot load the Plex Web interface, then you may have a DNS rebinding issue for `*.plex.direct` addresses. Try changing your system to use a public DNS server, such as [Cloudflare DNS](https://developers.cloudflare.com/1.1.1.1/setup/) or [Google Public DNS](https://developers.google.com/speed/public-dns/docs/using). If you are using a custom DNS server such as on a pfSense firewall, see the "DNS Rebinding" section of this Plex support article on [How to use Secure Server Connections](https://support.plex.tv/articles/206225077-how-to-use-secure-server-connections/).
@@ -249,6 +252,7 @@ Otherwise, you may have to set secure connections to "Preferred" in your Plex se
 
 #### <a id="general-q18">Q:</a> My Tautulli database got corrupted: "DatabaseError: database disk image is malformed" or "sqlite3.OperationalError".
 **A:** There are two ways to fix Tautulli when you get this message:
+
 ##### The Easy Way
 
 The easiest way to fix this is to just restore an older version of the database from the backup directory. To do this:
@@ -277,7 +281,7 @@ If restoring a backup won't work for you, or you want to retain as much history 
 11. Go to "File > Close Database".
 12. Replace your Tautulli database (`tautulli.db`) file with this new one.
 
-_Note:_
+**Note:**
 If you run into issues during step 9 above when building a new database from your exported SQL file the first thing to try would be a minimal export that _only_ saves your history and settings. To do this:
 1. Follow the steps above, however during step 5 instead of selecting all tables you will want to change that to only export the following tables:
     * mobile_devices
@@ -316,7 +320,6 @@ Country:           Canada (CA)
 
 If you would like to opt-out of data collection, you can toggle the "Send Anonymous System Analytics" checkbox under Settings > General > <kbd>Show Advanced</kbd>. It can also be disabled by setting the environment variable `TAUTULLI_SYSTEM_ANALYTICS=0`.
 
-
 #### <a id="ssl-update">Q:</a> I'm seeing an "Unable to connect to remote host because of a SSL error." message when trying to update.
 **A:** This is being caused by a combination of several different things. The initial cause is that GitHub has [disabled weak cryptographic standards](https://github.blog/engineering/crypto-deprecation-notice/), preventing clients using these standards from accessing their site. This has caused many different aspects of older systems to run into issues when working on updates.
 
@@ -347,7 +350,7 @@ http://localhost:8181/api/v2?apikey=YOUR_API_KEY&cmd=delete_media_info_cache&sec
 #### <a id="docker-mount">Q:</a> I get a warning that my Docker volume mount is not configured properly.
 **A:** The Docker volume mount for the `/config` folder is used to save all of your Tautulli data (history, settings, etc.). Make sure you have added a _bind_ volume mount from your host system to the `/config` folder of your Docker container. Refer to the [Installation](./installation.md#docker) instructions for more details. A bind volume mount will save all the data to your host system instead of inside the container itself. If you do not provide a volume mount, your data may be cleared when the container is recreated or updated.
 
-_Note:_ Tautulli is unable to detect named Docker volume mounts so the warning message may still appear. If you are using a named Docker volume instead of a bind volume mount then you may ignore the message or disable the check completely by setting `check_docker_mount = 0` in your `config.ini` file.
+**Note:** Tautulli is unable to detect named Docker volume mounts so the warning message may still appear. If you are using a named Docker volume instead of a bind volume mount then you may ignore the message or disable the check completely by setting `check_docker_mount = 0` in your `config.ini` file.
 
 #### <a id="data-location">Q:</a> Where is my Tautulli data (`config.ini`/`tautulli.db`) saved?
 **A:** The Tautulli data folder stores all your history, settings, backups, logs, etc. This includes the `tautulli.db` database file and your settings `config.ini` file. The easiest way to find the location of these files is to check the Settings > Help & Info page.
@@ -380,7 +383,7 @@ History for archived users and libraries is still logged, but it is hidden by de
 
 If you have satisfied all the above requirements, but nothing is still being logged, then the sessions might be stuck inside the database. Go to Settings > General > <kbd>Show Advanced</kbd> button at the top > Flush Temporary Sessions > Flush to flush the database, and history logging should be working again.
 
-_Note:_ If you are experiencing errors in the log, such as the [`DatabaseError: database disk image is malformed`](#general-q18) error, you should fix those first _before_ attempting to flush sessions above.
+**Note:** If you are experiencing errors in the log, such as the [`DatabaseError: database disk image is malformed`](#general-q18) error, you should fix those first _before_ attempting to flush sessions above.
 
 #### <a id="history-q4">Q:</a> Do I need to keep Tautulli running to record history?
 **A:** Yes. Tautulli cannot "see" your Plex activity if it isn't running, or retroactively import old history.
@@ -554,7 +557,7 @@ If you have checked the above and images in the newsletter are working for some 
 
 It's recommended to copy the current template to start off with. Download [recently_added.html](https://github.com/Tautulli/Tautulli/raw/master/data/interfaces/newsletters/recently_added.html) to a folder of your choice. You can then edit the `recently_added.html` file to match what you would like the newsletters to look like. The templating language in use here is [Mako](http://www.makotemplates.org/).
 
-_Note: Your folder can be located anywhere Tautulli has access to, except inside the newsletter output folder, but the file **must** be named `recently_added.html`. A folder on a mounted path also needs `allow_mounted_folders = 1` set manually in your `config.ini` file._
+**Note:** Your folder can be located anywhere Tautulli has access to, except inside the newsletter output folder, but the file **must** be named `recently_added.html`. A folder on a mounted path also needs `allow_mounted_folders = 1` set manually in your `config.ini` file.
 
 After you have that set up, you need to tell Tautulli to use the new template. Do this by filling in the **full** path to the folder you created above in the Settings > Notifications & Newsletters > <kbd>Show Advanced</kbd> button > [Custom Newsletter Templates Folder](./images/newsletter_custom_template_folder.png) option.
 
@@ -571,7 +574,7 @@ You can view all the raw JSON data available to be used in the newsletter templa
 
 > Run the installer, select all the defaults except for the section called "Adjusting your PATH environment" - here select **"Git from the command line and also from 3rd-party software"**.
 
-_Note: If you are seeing this and aren't running Windows, it's likely you are hitting the [SSL error](#ssl-update) FAQ entry!_
+**Note:** If you are seeing this and aren't running Windows, it's likely you are hitting the [SSL error](#ssl-update) FAQ entry!
 
 #### <a id="windows-q3">Q:</a> When trying to update, the logs say "Invalid update data, update failed."
 **A:** Delete the `update` folder inside the Tautulli directory and try updating again.
@@ -599,7 +602,6 @@ sudo xcode-select --install
 
 #### <a id="osx-python-dock">Q:</a> How do I get rid of the Python rocket icon in my dock?
 **A:** Unfortunately, the Python dock icon is required when the menu bar icon is enabled and you are running Tautulli using Python directly. You can either disable the menu bar icon, or reinstall Tautulli using the macOS pkg instead (refer to the [macOS installation instructions](./installation.md#macos) for details). The pkg install will not show any dock icons regardless if the menu bar icon is enabled or disabled.
-
 
 ---
 
@@ -638,4 +640,4 @@ sudo xcode-select --install
 sudo snap connect tautulli:removable-media :removable-media
 ```
 
-Note: The root user needs write access if you intend to write to a mount inside `/media` or `/mnt`.
+**Note:** The root user needs write access if you intend to write to a mount inside `/media` or `/mnt`.
