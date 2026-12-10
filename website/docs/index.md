@@ -1,6 +1,6 @@
 ---
-title: Home
-sidebar_label: Home
+title: Introduction
+sidebar_label: Introduction
 slug: /
 ---
 

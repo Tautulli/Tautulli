@@ -81,7 +81,7 @@ class API2(object):
     def docs_md(self):
         """ Return the api docs formatted with markdown."""
 
-        return self._api_make_md()
+        return f"<pre>{self._api_make_md()}</pre>"
 
     def docs(self):
         """ Return the api docs as a dict where commands are keys, docstring are value."""
@@ -567,59 +567,6 @@ class API2(object):
     def _api_make_md(self):
         """ Tries to make a API.md to simplify the api docs. """
 
-        head = '''## General structure
-The API endpoint is
-```
-http://IP_ADDRESS:PORT + [/HTTP_ROOT] + /api/v2?cmd=$command
-```
-
-The API key can be passed as an `X-Api-Key` header (in v2.18.0 or greater) or as an `apikey` parameter. The header is preferred for security reasons.
-```
-http://IP_ADDRESS:PORT + [/HTTP_ROOT] + /api/v2?cmd=$command
-HEADER: X-Api-Key: $apikey
-```
-Or
-```
-http://IP_ADDRESS:PORT + [/HTTP_ROOT] + /api/v2?apikey=$apikey&cmd=$command
-```
-
-Example:
-```
-http://localhost:8181/api/v2?cmd=get_metadata&rating_key=153037
-HEADER: X-Api-Key: 66198313a092496b8a725867d2223b5f
-```
-Or
-```
-http://localhost:8181/api/v2?apikey=66198313a092496b8a725867d2223b5f&cmd=get_metadata&rating_key=153037
-```
-
-Response example (default `json`)
-```
-{
-    "response": {
-        "data": [
-            {
-                "loglevel": "INFO",
-                "msg": "Signal 2 caught, saving and exiting...",
-                "thread": "MainThread",
-                "time": "22-sep-2015 01:42:56 "
-            }
-        ],
-        "message": null,
-        "result": "success"
-    }
-}
-```
-```
-General optional parameters:
-
-    out_type:   "json" or "xml"
-    callback:   "pong"
-    debug:      1
-```
-
-## API methods'''
-
         body = ''
         doc = self._api_docs(md=True)
         for k in sorted(doc):
@@ -628,8 +575,7 @@ General optional parameters:
             body += '' if not v else v + '\n'
             body += '\n\n'
 
-        result = head + '\n\n' + body
-        return '<pre>' + result + '</pre>'
+        return body
 
     def _api_responds(self, result_type='error', data=None, msg=''):
         """ Formats the result to a predefined dict so we can change it the to

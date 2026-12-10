@@ -13,7 +13,7 @@ const preview = Boolean(branch) && branch !== 'master';
 
 // generate-docs.py writes these pages. Their edit links open the source file.
 const editSources = {
-  'api-reference.md': 'plexpy/webserve.py',
+  'api-reference.md': 'website/docs/_api-reference.md',
   'exporter-guide.md': 'website/docs/_exporter-guide.md',
 };
 
