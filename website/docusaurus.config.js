@@ -1,15 +1,25 @@
 // @ts-check
 
 const repo = 'https://github.com/Tautulli/Tautulli';
-const releasedUrl = 'https://docs.tautulli.com';
-const nightlyUrl = 'https://nightly.docs.tautulli.com';
+const baseDomain = 'docs.tautulli.com';
+const releasedUrl = `https://${baseDomain}`;
+const nightlyUrl = `https://nightly.${baseDomain}`;
 
-// Cloudflare Pages sets CF_PAGES_BRANCH and CF_PAGES_URL in its builds.
+// Cloudflare Workers sets WORKERS_CI_BRANCH in its builds.
 // master is the released site. Every other branch is a preview with noindex.
-// nightly uses nightlyUrl. The other branches use their own pages.dev URL.
-const branch = process.env.CF_PAGES_BRANCH;
+// nightly uses nightlyUrl. The other branches use their own previewURL.
+const branch = process.env.WORKERS_CI_BRANCH;
 const nightly = branch === 'nightly';
 const preview = Boolean(branch) && branch !== 'master';
+
+// Sanitize branch name (e.g., "feat/my-branch" -> "feat-my-branch")
+// to match Cloudflare's preview slug and construct the Worker preview URL.
+const branchSlug = branch
+  ? branch.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '')
+  : '';
+const previewUrl = branchSlug
+  ? `https://${branchSlug}.${baseDomain}`
+  : '';
 
 // generate-docs.py writes these pages. Their edit links open the source file.
 const editSources = {
@@ -24,7 +34,7 @@ module.exports = {
   favicon: 'img/favicon.ico',
   url:
     process.env.DOCS_URL ||
-    (nightly ? nightlyUrl : preview ? process.env.CF_PAGES_URL : releasedUrl),
+    (nightly ? nightlyUrl : preview ? previewUrl : releasedUrl),
   baseUrl: process.env.DOCS_BASE_URL || '/',
   noIndex: preview,
   // Pages build to installation.html. Cloudflare Pages serves it at
