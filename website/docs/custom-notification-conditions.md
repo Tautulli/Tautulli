@@ -1,7 +1,6 @@
 ---
 title: Custom Notification Conditions
 sidebar_label: Notification Conditions
-sidebar_position: 8
 ---
 
 # Custom Notification Conditions

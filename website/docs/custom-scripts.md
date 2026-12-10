@@ -1,7 +1,6 @@
 ---
 title: Custom Scripts
 sidebar_label: Custom Scripts
-sidebar_position: 9
 ---
 
 # Custom Scripts

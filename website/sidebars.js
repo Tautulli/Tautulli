@@ -1,23 +1,41 @@
-// Same order and groups as the wiki _Sidebar.md. Every page is listed by
-// id, so a missing page fails the build.
-
-const separator = {type: 'html', value: '<hr>', defaultStyle: true};
+// Every page is listed by id, so a missing page fails the build.
 
 /** @type {import('@docusaurus/plugin-content-docs').SidebarsConfig} */
 module.exports = {
   docs: [
     'index',
-    'installation',
-    separator,
-    'asking-for-support',
-    'frequently-asked-questions',
-    'notification-agents-guide',
-    'custom-notification-conditions',
-    'exporter-guide',
-    '3rd-party-apis-guide',
-    'debugging',
-    separator,
-    'custom-scripts',
-    'api-reference',
+    {
+      type: 'category',
+      label: 'Getting Started',
+      collapsed: true,
+      items: ['installation', 'tautulli-login'],
+    },
+    {
+      type: 'category',
+      label: 'Getting Help',
+      collapsed: true,
+      items: [
+        'frequently-asked-questions',
+        'asking-for-support',
+        'debugging',
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Using Tautulli',
+      collapsed: true,
+      items: [
+        'notification-agents-guide',
+        'custom-notification-conditions',
+        'exporter-guide',
+        '3rd-party-apis-guide',
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Extending Tautulli',
+      collapsed: true,
+      items: ['custom-scripts', 'api-reference'],
+    },
   ],
 };

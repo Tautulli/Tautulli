@@ -1,7 +1,6 @@
 ---
 title: 3rd Party APIs Guide
 sidebar_label: 3rd Party APIs
-sidebar_position: 10
 ---
 
 # 3rd Party APIs Guide

@@ -1,7 +1,6 @@
 ---
 title: Debugging Tautulli
 sidebar_label: Debugging
-sidebar_position: 5
 ---
 
 # Debugging Tautulli

@@ -1,7 +1,6 @@
 ---
 title: Notification Agents Guide
 sidebar_label: Notification Agents
-sidebar_position: 7
 ---
 
 # Notification Agents Guide

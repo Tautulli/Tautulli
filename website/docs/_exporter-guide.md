@@ -1,7 +1,6 @@
 ---
 title: Exporter Guide
-sidebar_label: Exporter Guide
-sidebar_position: 11
+sidebar_label: Exporter
 ---
 
 # Exporter Guide

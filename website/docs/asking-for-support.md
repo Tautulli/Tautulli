@@ -1,7 +1,6 @@
 ---
 title: Asking for Support
 sidebar_label: Asking for Support
-sidebar_position: 4
 ---
 
 # Asking for Support
