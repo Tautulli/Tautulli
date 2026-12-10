@@ -121,7 +121,7 @@ sidebar_position: 6
 
 **Note:** If your password is encrypted in the config file, you will have to delete the entire line to disable authentication and reset your password in the Tautulli settings. Without a password, Tautulli only accepts connections from your local network.
 
-If you never set a password, Tautulli v2.19.0 and newer generates a temporary random password. Refer to the [Tautulli Login](./installation.md#tautulli-login) instructions to find it in the Tautulli logs.
+If you never set a password, Tautulli v2.19.0 and newer generates a temporary random password. Refer to the [Tautulli Login](./tautulli-login.md) instructions to find it in the Tautulli logs.
 
 #### <a id="general-q4">Q:</a> I can't reach the web interface!
 **A:** Shut down Tautulli and open the Tautulli `config.ini` file with your preferred text editor, search for the lines that begin with `http_host`, `http_port`, and `http_root` and remove the entire line. You should also remove the line for `enable_https` from the file. After you have removed these lines from `config.ini`, go ahead and start Tautulli. It will listen on the default IP address and port (`http://localhost:8181`).
