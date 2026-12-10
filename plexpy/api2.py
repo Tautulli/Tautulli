@@ -345,7 +345,7 @@ class API2(object):
         return data
 
     def backup_db(self):
-        """ Create a manual backup of the `plexpy.db` file."""
+        """ Create a manual backup of the `tautulli.db` file."""
 
         data = database.make_backup()
         self._api_result_type = 'success' if data else 'error'

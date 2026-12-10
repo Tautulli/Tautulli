@@ -1642,7 +1642,7 @@ class WebInterface(object):
                           "current": false,
                           "expiry": "2021-06-30 18:48:03",
                           "friendly_name": "Jon Snow",
-                          "host": "http://plexpy.castleblack.com",
+                          "host": "http://tautulli.castleblack.com",
                           "ip_address": "xxx.xxx.xxx.xxx",
                           "os": "Mac OS X",
                           "row_id": 1,
@@ -3619,7 +3619,7 @@ class WebInterface(object):
     @cherrypy.tools.json_out()
     @requireAuth(member_of("admin"))
     def backup_config(self, **kwargs):
-        """ Creates a manual backup of the plexpy.db file """
+        """ Creates a manual backup of the tautulli.db file """
 
         result = config.make_backup()
 
@@ -3664,7 +3664,7 @@ class WebInterface(object):
     @cherrypy.tools.json_out()
     @requireAuth(member_of("admin"))
     def backup_db(self, **kwargs):
-        """ Creates a manual backup of the plexpy.db file """
+        """ Creates a manual backup of the tautulli.db file """
 
         result = database.make_backup()
 

@@ -53,7 +53,7 @@ The exporter has several predefined export levels. The export levels are separat
 | **Level 1** | Basic Metadata | Only basic metadata such as `title`, `year`, `summary`, etc. |
 | **Level 2** | Extended Metadata | Tags such as `genres.tag`, `collections.tag`, `roles.tag`, etc. |
 | **Level 3** | Advanced Metadata | Fields such as Plex API keys for `art`, `thumb`, `theme`, etc. |
-| **Level 9** | All Metadata | All metadata will be exported. |
+| **Level 9** | All Metadata | All metadata will be exported, except for resource file attributes, which are only exported when added as custom fields. |
 
 | Media Info Export Level | Name | Description |
 | :---: | --- | --- |

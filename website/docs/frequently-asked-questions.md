@@ -1,6 +1,6 @@
 ---
 title: Frequently Asked Questions
-sidebar_label: FAQ
+sidebar_label: Frequently Asked Questions
 sidebar_position: 6
 ---
 
@@ -304,7 +304,7 @@ If you run into issues during step 9 above when building a new database from you
 
 ```
 App Name:          Tautulli
-App Version:       v2.18.0
+App Version:       v2.19.2
 Install Method:    git
 Git Branch:        master
 Platform:          Windows 11 (10.0.26200)
