@@ -30,7 +30,7 @@ const editSources = {
 /** @type {import('@docusaurus/types').Config} */
 module.exports = {
   title: 'Tautulli',
-  tagline: 'Tautulli documentation',
+  tagline: 'Monitor your Plex Media Server',
   favicon: 'img/favicon.ico',
   url:
     process.env.DOCS_URL ||
@@ -90,11 +90,15 @@ module.exports = {
     }),
     navbar: {
       title: 'Tautulli',
-      logo: {alt: 'Tautulli logo', src: 'img/logo.svg'},
+      logo: {alt: 'Tautulli', src: 'img/logo.svg'},
       items: [
         ...(preview ? [] : [{href: nightlyUrl, label: 'Nightly docs', position: 'right'}]),
+        {href: 'https://tautulli.com/discord', label: 'Discord', position: 'right'},
         {href: repo, label: 'GitHub', position: 'right'},
       ],
     },
+    footer: {
+      copyright: `Copyright © ${new Date().getFullYear()} Tautulli. Built with Docusaurus.`,
+    }
   },
 };
