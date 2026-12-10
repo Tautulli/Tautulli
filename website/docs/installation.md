@@ -10,9 +10,13 @@ Tautulli can be installed in many ways depending on your platform. Choose the in
 
 ## Windows
 
+### Installer
+
 Download and run the latest Windows `.exe` installer from the [GitHub Releases page](https://github.com/Tautulli/Tautulli/releases/latest).
 
 **Note:** The `.exe` installer requires Windows 10 or newer. For Windows 8.1 please use the alternate installation instructions below with Python 3.12.
+
+### Windows Package Manager
 
 Tautulli is also available via the [Windows Package Manager](https://winget.run/).
 
@@ -50,9 +54,13 @@ Tautulli is also available via the [Windows Package Manager](https://winget.run/
 
 ## macOS
 
+### Installer
+
 Download and run the latest macOS `.pkg` installer from the [GitHub Releases page](https://github.com/Tautulli/Tautulli/releases/latest).
 
 **Note:** Download the `arm64` `.pkg` for Apple silicon Macs or the `x86_64` `.pkg` for Intel Macs. The `x86_64` installer requires macOS 10.15 (Catalina) or newer. For macOS 10.14 (Mojave) and older please use the alternate installation instructions below.
+
+### Homebrew
 
 Tautulli is also available via [Homebrew](https://brew.sh/).
 
@@ -84,12 +92,22 @@ Tautulli will be installed to `/Applications/Tautulli`
 
 ## Linux
 
+### Snap
+
 Tautulli can be installed on most Linux distribution using a Snap.
 
 1. Select your Linux distribution at the bottom of the [Tautulli Snapcraft page](https://snapcraft.io/tautulli) to install `snapd`.
     * If your Linux distribution is not listed, additional instructions can be found [here](https://snapcraft.io/docs/installing-snapd).
 1. Install Tautulli: `sudo snap install tautulli`
 1. Tautulli will be loaded in your browser or listening on http://localhost:8181/
+
+### Flatpak
+
+Tautulli is also available as a Flatpak.
+
+1. Download the latest `.flatpak` file from the [GitHub Releases page](https://github.com/Tautulli/Tautulli/releases/latest).
+1. To install the Flatpak run `flatpak install --user Tautulli-linux-<version>-<arch>.flatpak`, where `<version>` is the version number and `<arch>` is your system architecture (e.g. `x86_64` or `aarch64`).
+1. Launch Tautulli from your applications menu or by running `flatpak run com.tautulli.Tautulli`. Tautulli will be loaded in your browser or listening on http://localhost:8181/
 
 <details>
 <summary>Alternate installation instructions</summary>
