@@ -1201,8 +1201,10 @@ def build_media_notify_params(notify_action=None, session=None, timeline=None, m
         'critic_rating':  critic_rating,
         'audience_rating': audience_rating,
         'imdb_rating': notify_params['imdb_rating'],
-        'rotten_tomatoes_critic_rating': notify_params['rotten_tomatoes_critic_rating'],
-        'rotten_tomatoes_audience_rating': notify_params['rotten_tomatoes_audience_rating'],
+        'rotten_tomatoes_critic_rating':
+            notify_params['rotten_tomatoes_critic_rating'],
+        'rotten_tomatoes_audience_rating':
+            notify_params['rotten_tomatoes_audience_rating'],
         'user_rating': notify_params['user_rating'],
         'duration': duration,
         'duration_sec': duration_sec,

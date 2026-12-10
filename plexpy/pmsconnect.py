@@ -64,19 +64,26 @@ _PARENT_METADATA_CACHE_MAX = 512
 
 
 def _get_provider_ratings(item):
-    """Read the item's provider ratings, preferring Rating elements over legacy attributes."""
-    entries = [(node.getAttribute('image'), node.getAttribute('type'), node.getAttribute('value'))
-               for node in item.childNodes if node.nodeName == 'Rating']
+    """Prefer provider Rating elements over legacy rating attributes."""
+    # Nested extras have their own ratings. Only read this item's direct tags.
+    entries = [
+        (node.getAttribute('image'), node.getAttribute('type'),
+         node.getAttribute('value'))
+        for node in item.childNodes if node.nodeName == 'Rating'
+    ]
     entries.extend((
-        (item.getAttribute('ratingImage'), 'critic', item.getAttribute('rating')),
-        (item.getAttribute('audienceRatingImage'), 'audience', item.getAttribute('audienceRating')),
+        (item.getAttribute('ratingImage'), 'critic',
+         item.getAttribute('rating')),
+        (item.getAttribute('audienceRatingImage'), 'audience',
+         item.getAttribute('audienceRating')),
     ))
 
     ratings = {}
     for image, rating_type, raw_value in entries:
         if image.startswith('imdb://'):
             key = 'imdb_rating'
-        elif image.startswith('rottentomatoes://') and rating_type in ('critic', 'audience'):
+        elif (image.startswith('rottentomatoes://')
+              and rating_type in ('critic', 'audience')):
             key = 'rotten_tomatoes_{}_rating'.format(rating_type)
         else:
             continue
@@ -86,7 +93,8 @@ def _get_provider_ratings(item):
         except ValueError:
             continue
         if 0 <= value <= 10 and key not in ratings:
-            ratings[key] = value if key == 'imdb_rating' else helpers.get_percent(value, 10)
+            ratings[key] = (value if key == 'imdb_rating'
+                            else helpers.get_percent(value, 10))
 
     return ratings
 
