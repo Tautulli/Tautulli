@@ -29,7 +29,7 @@ tzdata==2026.6
 tzlocal==5.4.5
 urllib3==2.8.0
 websocket-client==1.9.2
-xmltodict==1.0.6
+xmltodict==1.1.0
 
 # facebook-sdk==3.1.0  # Manually patched for Python 3.13
 # gntp==1.0.3  # Manually patched for Python 3.13
