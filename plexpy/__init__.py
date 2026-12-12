@@ -413,6 +413,14 @@ def daemonize():
 
 def launch_browser(host, port, root):
     if not no_browser:
+        if CONFIG.LAUNCH_BROWSER_HTTP_BASE_URL and CONFIG.HTTP_BASE_URL:
+            try:
+                webbrowser.open(CONFIG.HTTP_BASE_URL.rstrip('/') + root)
+                return
+            except Exception as e:
+                logger.error("Could not launch browser: %s" % e)
+                return
+
         if host in ('0.0.0.0', '::', ''):
             host = 'localhost'
 

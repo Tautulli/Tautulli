@@ -592,6 +592,12 @@
                             </label>
                             <p class="help-block">Launch browser pointed to Tautulli on startup.</p>
                         </div>
+                        <div class="checkbox advanced-setting">
+                            <label>
+                                <input type="checkbox" name="launch_browser_http_base_url" id="launch_browser_http_base_url" value="1" ${config['launch_browser_http_base_url']}> Use Public Tautulli Domain when Launching Browser
+                            </label>
+                            <p class="help-block">Use the Public Tautulli Domain setting when launching the browser.</p>
+                        </div>
                         <div class="form-group">
                             <label for="http_port">HTTP Port</label> ${docker_msg | n}
                             <div class="row">
@@ -606,12 +612,12 @@
                             <label for="http_base_url">Public Tautulli Domain</label>
                             <div class="row">
                                 <div class="col-md-8">
-                                    <input type="text" class="form-control" id="http_base_url" name="http_base_url" value="${config['http_base_url']}" placeholder="http://mydomain.com" data-parsley-trigger="change" data-parsley-pattern="^https?:\/\/\S+$" data-parsley-errors-container="#http_base_url_error"  data-parsley-error-message="Invalid URL">
+                                    <input type="text" class="form-control" id="http_base_url" name="http_base_url" value="${config['http_base_url']}" placeholder="https://mydomain.com" data-parsley-trigger="change" data-parsley-pattern="^https?:\/\/\S+$" data-parsley-errors-container="#http_base_url_error"  data-parsley-error-message="Invalid URL">
                                 </div>
                                 <div id="http_base_url_error" class="alert alert-danger settings-alert" role="alert"></div>
                             </div>
                             <p class="help-block">
-                                Set your public Tautulli domain for self-hosted notification images and newsletters. (e.g. http://mydomain.com)
+                                Set your public Tautulli domain for self-hosted notification images and newsletters. (e.g. https://mydomain.com)
                             </p>
                         </div>
                         <div class="form-group advanced-setting">
