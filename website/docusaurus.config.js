@@ -85,6 +85,8 @@ module.exports = {
     ...(nightly && {
       announcementBar: {
         content: `These docs follow the nightly branch and may describe unreleased changes. <a href="${releasedUrl}">Read the released docs</a>.`,
+        backgroundColor: 'var(--ifm-color-emphasis-100)',
+        textColor: 'var(--ifm-font-color-base)',
         isCloseable: false,
       },
     }),
