@@ -45,6 +45,14 @@ from plexpy import pmsconnect
 from plexpy import request
 
 
+_PROVIDER_RATING_PARAMS = (
+    'imdb_rating',
+    'rotten_tomatoes_critic_rating',
+    'rotten_tomatoes_audience_rating',
+    'themoviedb_rating',
+)
+
+
 def process_queue():
     queue = plexpy.NOTIFY_QUEUE
     while True:
@@ -1200,11 +1208,7 @@ def build_media_notify_params(notify_action=None, session=None, timeline=None, m
         'rating': rating,
         'critic_rating':  critic_rating,
         'audience_rating': audience_rating,
-        'imdb_rating': notify_params['imdb_rating'],
-        'rotten_tomatoes_critic_rating':
-            notify_params['rotten_tomatoes_critic_rating'],
-        'rotten_tomatoes_audience_rating':
-            notify_params['rotten_tomatoes_audience_rating'],
+        **{name: notify_params[name] for name in _PROVIDER_RATING_PARAMS},
         'user_rating': notify_params['user_rating'],
         'duration': duration,
         'duration_sec': duration_sec,
