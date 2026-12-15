@@ -64,7 +64,7 @@ _PARENT_METADATA_CACHE_MAX = 512
 
 
 def _get_provider_ratings(item):
-    """Prefer provider Rating elements over legacy rating attributes."""
+    """Return all provider scores, leaving unavailable ratings blank."""
     # Nested extras have their own ratings. Only read this item's direct tags.
     entries = [
         (helpers.get_xml_attr(node, 'image'),
@@ -79,7 +79,8 @@ def _get_provider_ratings(item):
          helpers.get_xml_attr(item, 'audienceRating')),
     ))
 
-    ratings = {}
+    # A valid direct score, including zero, takes priority over legacy values.
+    ratings = dict.fromkeys(common.PROVIDER_RATING_KEYS, '')
     for image, rating_type, raw_value in entries:
         if image.startswith('imdb://'):
             key = 'imdb_rating'
@@ -93,7 +94,7 @@ def _get_provider_ratings(item):
 
         # Plex supplies 0–10 scores. Display TMDB and RT as percentages.
         value = helpers.cast_to_float(raw_value, default=-1)
-        if 0 <= value <= 10 and key not in ratings:
+        if 0 <= value <= 10 and ratings[key] == '':
             ratings[key] = (value if key == 'imdb_rating'
                             else helpers.get_percent(value, 10))
 
@@ -716,6 +717,7 @@ class PmsConnect(object):
                                'child_count': helpers.get_xml_attr(m, 'childCount')
                                }
 
+                recent_item.update(_get_provider_ratings(m))
                 recents_list.append(recent_item)
 
         output = {'recently_added': sorted(recents_list, key=lambda k: k['added_at'], reverse=True)}
@@ -767,6 +769,11 @@ class PmsConnect(object):
 
             if metadata:
                 _cache_time = metadata.pop('_cache_time', 0)
+                # Older session caches may lack some or all provider scores.
+                if 'rating' in metadata:
+                    for key in common.PROVIDER_RATING_KEYS:
+                        metadata.setdefault(key, '')
+
                 # Return cached metadata if less than cache_seconds ago
                 if return_cache or helpers.timestamp() - _cache_time <= plexpy.CONFIG.METADATA_CACHE_SECONDS:
                     return metadata
@@ -1609,7 +1616,7 @@ class PmsConnect(object):
         else:
             return metadata
 
-        if metadata_type in ('movie', 'show', 'season', 'episode'):
+        if 'rating' in metadata:
             metadata.update(_get_provider_ratings(metadata_main))
 
         # Get additional metadata EPG provider
@@ -2716,6 +2723,7 @@ class PmsConnect(object):
                                        'collections': collections,
                                        'full_title': helpers.get_xml_attr(m, 'title')
                                        }
+                    children_output.update(_get_provider_ratings(m))
                     children_list.append(children_output)
 
         output = {'children_count': helpers.cast_to_int(helpers.get_xml_attr(xml_head[0], 'size')),

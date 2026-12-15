@@ -1,4 +1,4 @@
-"""Provider-specific ratings in media notification templates."""
+"""Provider-specific ratings in Plex metadata and notification templates."""
 
 from xml.dom.minidom import parseString
 
@@ -121,6 +121,57 @@ def test_legacy_show_tmdb_rating(app_config):
     metadata = pmsconnect.PmsConnect().get_metadata_details(
         rating_key='42', metadata_xml=xml)
     assert metadata['themoviedb_rating'] == 74
+
+
+@pytest.mark.parametrize('tag, media_type', [
+    ('Video', 'movie'), ('Directory', 'show'), ('Directory', 'season'),
+    ('Video', 'episode'), ('Directory', 'artist'), ('Directory', 'album'),
+    ('Track', 'track'), ('Directory', 'photo'), ('Photo', 'photo'),
+    ('Directory', 'collection'), ('Video', 'clip'),
+])
+def test_metadata_includes_blank_provider_ratings(app_config, tag, media_type):
+    xml = parseString(f"""
+        <MediaContainer size="1">
+            <{tag} type="{media_type}" ratingKey="42" rating="7.2"/>
+        </MediaContainer>
+    """)
+    metadata = pmsconnect.PmsConnect().get_metadata_details(
+        rating_key='42', metadata_xml=xml)
+    assert metadata['rating'] == '7.2'
+    assert all(metadata[name] == '' for name in RATING_PARAMETERS)
+
+
+def test_item_lists_keep_zero_and_blank_scores(app_config, monkeypatch):
+    xml = parseString("""
+        <MediaContainer size="1">
+            <Video type="clip" audienceRatingImage="tmdb://image.rating"
+                   audienceRating="7.2">
+                <Rating image="tmdb://image.rating" type="audience" value="0"/>
+            </Video>
+        </MediaContainer>
+    """)
+    pms = pmsconnect.PmsConnect()
+    monkeypatch.setattr(pms, 'get_hub_recently_added', lambda *a, **kw: xml)
+    monkeypatch.setattr(pms, 'get_metadata_children', lambda *a, **kw: xml)
+    metadata = pms.get_metadata_details(metadata_xml=xml)
+    recent = pms.get_recently_added_details(media_type='other_video')
+    children = pms.get_item_children(rating_key='42')
+    for item in (metadata, recent['recently_added'][0],
+                 children['children_list'][0]):
+        scores = tuple(item[name] for name in RATING_PARAMETERS)
+        assert scores == ('', '', '', 0)
+
+
+def test_cached_metadata_fills_missing_provider_ratings(app_config, tmp_path):
+    app_config.CACHE_DIR = str(tmp_path)
+    folder = tmp_path / 'session_metadata'
+    folder.mkdir()
+    (folder / 'metadata-sessionKey-1.json').write_text(
+        '{"rating": "7.2", "imdb_rating": 7.2}')
+    metadata = pmsconnect.PmsConnect().get_metadata_details(
+        cache_key='1', return_cache=True)
+    scores = tuple(metadata[name] for name in RATING_PARAMETERS)
+    assert scores == (7.2, '', '', '')
 
 
 def test_invalid_direct_score_uses_legacy_value(movie_parameters):

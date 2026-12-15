@@ -354,6 +354,13 @@ DATE_TIME_FORMATS = [
      },
 ]
 
+PROVIDER_RATING_KEYS = (
+    'imdb_rating',
+    'rotten_tomatoes_critic_rating',
+    'rotten_tomatoes_audience_rating',
+    'themoviedb_rating',
+)
+
 NOTIFICATION_PARAMETERS = [
     {
         'category': 'Global',
