@@ -564,7 +564,7 @@ NOTIFICATION_PARAMETERS = [
              {'name': 'Rating', 'type': 'float', 'value': 'rating', 'description': 'The rating (out of 10) for the item.'},
              {'name': 'Critic Rating', 'type': 'int', 'value': 'critic_rating', 'description': 'The critic rating (%) for the item.', 'help_text': 'Ratings source must be Rotten Tomatoes for the Plex Movie agent'},
              {'name': 'Audience Rating', 'type': 'float', 'value': 'audience_rating', 'description': 'The audience rating for the item.', 'help_text': 'Rating out of 10 for IMDB, percentage (%) for Rotten Tomatoes and TMDB.'},
-             {'name': 'IMDb Rating', 'type': 'float', 'value': 'imdb_rating',
+             {'name': 'IMDB Rating', 'type': 'float', 'value': 'imdb_rating',
               'description': 'The IMDB audience rating (out of 10) '
                              'for the item.',
               'help_text': 'Only when available from Plex, blank otherwise.'},
