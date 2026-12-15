@@ -769,11 +769,6 @@ class PmsConnect(object):
 
             if metadata:
                 _cache_time = metadata.pop('_cache_time', 0)
-                # Older session caches may lack some or all provider scores.
-                if 'rating' in metadata:
-                    for key in common.PROVIDER_RATING_KEYS:
-                        metadata.setdefault(key, '')
-
                 # Return cached metadata if less than cache_seconds ago
                 if return_cache or helpers.timestamp() - _cache_time <= plexpy.CONFIG.METADATA_CACHE_SECONDS:
                     return metadata

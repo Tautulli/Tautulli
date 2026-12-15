@@ -162,18 +162,6 @@ def test_item_lists_keep_zero_and_blank_scores(app_config, monkeypatch):
         assert scores == ('', '', '', 0)
 
 
-def test_cached_metadata_fills_missing_provider_ratings(app_config, tmp_path):
-    app_config.CACHE_DIR = str(tmp_path)
-    folder = tmp_path / 'session_metadata'
-    folder.mkdir()
-    (folder / 'metadata-sessionKey-1.json').write_text(
-        '{"rating": "7.2", "imdb_rating": 7.2}')
-    metadata = pmsconnect.PmsConnect().get_metadata_details(
-        cache_key='1', return_cache=True)
-    scores = tuple(metadata[name] for name in RATING_PARAMETERS)
-    assert scores == (7.2, '', '', '')
-
-
 def test_invalid_direct_score_uses_legacy_value(movie_parameters):
     params = movie_parameters(
         'audienceRatingImage="themoviedb://image.rating" audienceRating="7.0"',
