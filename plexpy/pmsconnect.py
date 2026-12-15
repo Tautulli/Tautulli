@@ -80,7 +80,7 @@ def _get_provider_ratings(item):
     ))
 
     # A valid direct score, including zero, takes priority over legacy values.
-    ratings = dict.fromkeys(common.PROVIDER_RATING_KEYS, '')
+    ratings = dict.fromkeys(common.RATING_PROVIDER_KEYS, '')
     for image, rating_type, raw_value in entries:
         if image.startswith('imdb://'):
             key = 'imdb_rating'
