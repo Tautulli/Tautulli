@@ -279,18 +279,6 @@ def notify_custom_conditions(notifier_id=None, parameters=None):
             if not isinstance(values, list):
                 values = [values]
 
-            # Only "is ~" can match a missing score. Keep the empty marker
-            # out of numeric comparisons so it cannot become a real zero.
-            if parameter in _PROVIDER_RATING_PARAMS:
-                if parameter_value in ('', None):
-                    evaluated = operator == 'is' and '~' in values
-                    evaluated_conditions.append(evaluated)
-                    logger.debug("Tautulli NotificationHandler :: {%s} "
-                                 "Missing %s > %s"
-                                 % (i+1, parameter, evaluated))
-                    continue
-                values = [v for v in values if v != '~']
-
             # Cast the condition values to the correct type
             try:
                 if parameter_type == 'str':

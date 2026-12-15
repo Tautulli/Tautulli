@@ -1,6 +1,5 @@
-"""Provider-specific ratings in media notification templates and filters."""
+"""Provider-specific ratings in media notification templates."""
 
-import json
 from xml.dom.minidom import parseString
 
 import pytest
@@ -149,58 +148,3 @@ def test_invalid_and_nested_ratings_are_omitted(movie_parameters):
         </Extras>
     """)
     assert tuple(params[name] for name in RATING_PARAMETERS) == ('', '', '', '')
-
-
-def rating_notifier(conditions, logic=''):
-    notifier_id = notifiers.add_notifier_config(
-        agent_id=notifiers.AGENT_IDS['email'])
-    assert notifiers.set_notifier_config(
-        notifier_id=notifier_id, custom_conditions=json.dumps(conditions),
-        custom_conditions_logic=logic)
-    return notifier_id
-
-
-@pytest.mark.parametrize('parameter', RATING_PARAMETERS)
-@pytest.mark.parametrize('operator, value', [
-    ('is', '0'),
-    ('is less than', '5'),
-])
-def test_rating_filters_distinguish_missing_from_zero(
-        app_db, parameter, operator, value):
-    notifier_id = rating_notifier([
-        {'parameter': parameter, 'operator': operator, 'value': [value]},
-    ])
-    matches = notification_handler.notify_custom_conditions
-    assert matches(notifier_id, {parameter: ''}) is False
-    assert matches(notifier_id, {parameter: None}) is False
-    assert matches(notifier_id, {parameter: 0}) is True
-    assert matches(notifier_id, {parameter: 8}) is False
-
-
-def test_missing_rating_only_fails_its_own_condition(app_db):
-    notifier_id = rating_notifier([
-        {'parameter': 'themoviedb_rating', 'operator': 'is not',
-         'value': ['50']},
-        {'parameter': 'media_type', 'operator': 'is', 'value': ['movie']},
-    ], logic='{1} or {2}')
-    matches = notification_handler.notify_custom_conditions
-    assert matches(notifier_id, {'media_type': 'movie'}) is True
-    assert matches(notifier_id, {'media_type': 'show'}) is False
-
-
-@pytest.mark.parametrize('parameter', ['imdb_rating', 'themoviedb_rating'])
-@pytest.mark.parametrize('operator, values, expected', [
-    ('is', ['~'], (True, False, False)),
-    ('is not', ['~'], (False, True, True)),
-    ('is', ['~', '8'], (True, False, True)),
-    ('is not', ['~', '8'], (False, True, False)),
-    ('is greater than', ['~'], (False, False, False)),
-])
-def test_rating_filters_handle_explicit_empty_values(
-        app_db, parameter, operator, values, expected):
-    notifier_id = rating_notifier([
-        {'parameter': parameter, 'operator': operator, 'value': values},
-    ])
-    matches = notification_handler.notify_custom_conditions
-    assert tuple(matches(notifier_id, {parameter: score})
-                 for score in ('', 0, 8)) == expected
