@@ -133,6 +133,13 @@ def test_cast_to_float(value, expected):
     assert cast_to_float(value) == expected
 
 
+@pytest.mark.parametrize("value, expected", [
+    (None, None), ("", None), ("bad", None), ("0", 0.0),
+])
+def test_cast_to_float_with_default(value, expected):
+    assert cast_to_float(value, default=None) == expected
+
+
 # ---------------------------------------------------------------------------
 # bool_true
 # ---------------------------------------------------------------------------

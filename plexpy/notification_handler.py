@@ -1200,6 +1200,7 @@ def build_media_notify_params(notify_action=None, session=None, timeline=None, m
         'rating': rating,
         'critic_rating':  critic_rating,
         'audience_rating': audience_rating,
+        **{name: notify_params[name] for name in common.RATING_PROVIDER_KEYS},
         'user_rating': notify_params['user_rating'],
         'duration': duration,
         'duration_sec': duration_sec,

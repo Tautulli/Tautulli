@@ -555,14 +555,15 @@ def cast_to_int(s):
         return 0
 
 
-def cast_to_float(s):
+def cast_to_float(s, default=0):
+    """Return a float, or the supplied default for missing or invalid input."""
     # 0 and False still go through float(), which returns 0.0
     if s is None or s == '':
-        return 0
+        return default
     try:
         return float(s)
     except (ValueError, TypeError):
-        return 0
+        return default
 
 
 def helper_divmod(a, b):

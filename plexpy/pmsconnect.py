@@ -63,6 +63,44 @@ _PARENT_METADATA_TTL = 300  # seconds
 _PARENT_METADATA_CACHE_MAX = 512
 
 
+def _get_provider_ratings(item):
+    """Return all provider scores, leaving unavailable ratings blank."""
+    # Nested extras have their own ratings. Only read this item's direct tags.
+    entries = [
+        (helpers.get_xml_attr(node, 'image'),
+         helpers.get_xml_attr(node, 'type'),
+         helpers.get_xml_attr(node, 'value'))
+        for node in item.childNodes if node.nodeName == 'Rating'
+    ]
+    entries.extend((
+        (helpers.get_xml_attr(item, 'ratingImage'), 'critic',
+         helpers.get_xml_attr(item, 'rating')),
+        (helpers.get_xml_attr(item, 'audienceRatingImage'), 'audience',
+         helpers.get_xml_attr(item, 'audienceRating')),
+    ))
+
+    # A valid direct score, including zero, takes priority over legacy values.
+    ratings = dict.fromkeys(common.RATING_PROVIDER_KEYS, '')
+    for image, rating_type, raw_value in entries:
+        if image.startswith('imdb://'):
+            key = 'imdb_rating'
+        elif image.startswith(('themoviedb://', 'tmdb://')):
+            key = 'themoviedb_rating'
+        elif (image.startswith('rottentomatoes://')
+              and rating_type in ('critic', 'audience')):
+            key = 'rotten_tomatoes_{}_rating'.format(rating_type)
+        else:
+            continue
+
+        # Plex supplies 0–10 scores. Display TMDB and RT as percentages.
+        value = helpers.cast_to_float(raw_value, default=-1)
+        if 0 <= value <= 10 and ratings[key] == '':
+            ratings[key] = (value if key == 'imdb_rating'
+                            else helpers.get_percent(value, 10))
+
+    return ratings
+
+
 class PmsConnect(object):
     """
     Retrieve data from Plex Server
@@ -679,6 +717,7 @@ class PmsConnect(object):
                                'child_count': helpers.get_xml_attr(m, 'childCount')
                                }
 
+                recent_item.update(_get_provider_ratings(m))
                 recents_list.append(recent_item)
 
         output = {'recently_added': sorted(recents_list, key=lambda k: k['added_at'], reverse=True)}
@@ -1572,6 +1611,9 @@ class PmsConnect(object):
         else:
             return metadata
 
+        if 'rating' in metadata:
+            metadata.update(_get_provider_ratings(metadata_main))
+
         # Get additional metadata EPG provider
         epg_metadata = None
         if not epg_key and metadata['live']:
@@ -2307,6 +2349,7 @@ class PmsConnect(object):
                                 'extra_type': helpers.get_xml_attr(session, 'extraType'),
                                 'sub_type': helpers.get_xml_attr(session, 'subtype')
                                 }
+            metadata_details.update(_get_provider_ratings(session))
         else:
             channel_stream = 0
 
@@ -2675,6 +2718,7 @@ class PmsConnect(object):
                                        'collections': collections,
                                        'full_title': helpers.get_xml_attr(m, 'title')
                                        }
+                    children_output.update(_get_provider_ratings(m))
                     children_list.append(children_output)
 
         output = {'children_count': helpers.cast_to_int(helpers.get_xml_attr(xml_head[0], 'size')),
