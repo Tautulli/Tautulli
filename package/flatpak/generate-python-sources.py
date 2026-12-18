@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write python3-requirements.json for cryptography and Pillow.
+"""Write python3-requirements.json for cryptography.
 
 Tautulli vendors its other dependencies in lib/. The version comes from
 package/requirements-package.txt, the same pin the installers use.
@@ -18,7 +18,7 @@ from pathlib import Path
 ARCHES = ('x86_64', 'aarch64')
 HERE = Path(__file__).resolve().parent
 PACKAGE_REQS = HERE.parent / 'requirements-package.txt'
-NAMES = ('cryptography', 'pillow')
+NAMES = ('cryptography',)
 REQS = [line.strip() for line in PACKAGE_REQS.read_text().splitlines()
         if line.strip().split('==')[0].lower() in NAMES]
 

@@ -1,10 +1,8 @@
 import json
-from io import BytesIO
 from pathlib import Path
 
 import pytest
 from mako.lookup import TemplateLookup
-from PIL import Image
 
 from plexpy import discord_newsletter, newsletter_handler, newsletters, notifiers
 from plexpy.lock import FakeLock
@@ -41,25 +39,7 @@ def newsletter(app_db, monkeypatch):
 
 @pytest.fixture
 def poster_png():
-    source = BytesIO()
-    poster = Image.new('RGB', (180, 270), 'blue')
-    poster.paste('red', (0, 0, 180, 20))
-    poster.paste('green', (0, 250, 180, 270))
-    poster.save(source, format='PNG')
-    return source.getvalue()
-
-
-def test_poster_strip_preserves_top_and_bottom_of_each_poster(monkeypatch, poster_png):
-    monkeypatch.setattr(discord_newsletter, '_poster_image', lambda *args: poster_png)
-    files = {}
-    items = [{'title': f'Movie {i}'} for i in range(5)]
-    discord_newsletter._poster_gallery(None, files, items)
-
-    with Image.open(BytesIO(files['files[0]'][1])) as strip:
-        assert strip.size == (460, 168)
-        for x in (56, 172, 288, 404):
-            assert strip.getpixel((x, 0)) == (255, 0, 0)
-            assert strip.getpixel((x, 167)) == (0, 128, 0)
+    return b'\x89PNG\r\n\x1a\n'
 
 
 def test_sends_movie_and_tv_galleries_on_separate_pages(newsletter, monkeypatch, poster_png):
@@ -104,14 +84,19 @@ def test_sends_movie_and_tv_galleries_on_separate_pages(newsletter, monkeypatch,
     assert intro['content'].startswith('## Stillmatic Watchlist\n-# 27/04/2026 - 04/05/2026')
     assert movie_heading['content'] == '### Movies' and tv_heading['content'] == '### TV'
     assert gallery['type'] == 12
-    assert [item['media']['url'] for item in gallery['items']] == ['attachment://poster_0.png']
+    urls = [f'attachment://poster_{i}.png' for i in range(4)]
+    assert [item['description'] for item in gallery['items']] == ['Movie', 'Movie 2', 'Movie 3', 'Movie 4']
+    assert [item['media']['url'] for item in gallery['items']] == urls
     assert '1h 49m' in movies['content'] and 'A compact tagline.' in movies['content']
     assert '\u2605\u2605\u2605\u2605\u2606' in movies['content']
     assert 'https://plex.example.test/web#!/server/test-server/details?key=%2Flibrary%2Fmetadata%2F1' in movies['content']
     assert tv_gallery['type'] == 12
-    assert tv_gallery['items'] == [{'description': 'Show, Show 31, Show 32, Show 33',
-                                   'media': {'url': 'attachment://poster_0.png'}}]
-    assert first['attachments'] == tv_payload['attachments'] == [{'id': 0, 'filename': 'poster_0.png'}]
+    assert [item['description'] for item in tv_gallery['items']] == ['Show', 'Show 31', 'Show 32', 'Show 33']
+    assert [item['media']['url'] for item in tv_gallery['items']] == urls
+    expected_attachments = [{'id': i, 'filename': f'poster_{i}.png'} for i in range(4)]
+    assert first['attachments'] == tv_payload['attachments'] == expected_attachments
+    for submission in sent:
+        assert [submission['files'][f'files[{i}]'][1] for i in range(4)] == [poster_png] * 4
     assert images == ['/library/metadata/1/thumb/2', '/library/metadata/2/thumb',
                       '/library/metadata/3/thumb', '/library/metadata/4/thumb',
                       '/library/metadata/30/thumb', '/library/metadata/31/thumb',
@@ -122,17 +107,14 @@ def test_sends_movie_and_tv_galleries_on_separate_pages(newsletter, monkeypatch,
         '-# *A compact tagline.*', '', '**Movie 2**', '-# *' + 'x' * 77 + '...*']
 
 
-@pytest.mark.parametrize('pillow, corrupt', [(True, True), (False, False)])
-def test_artwork_lookup_budget_lets_text_send_without_images(newsletter, monkeypatch, pillow, corrupt):
-    if not pillow:
-        monkeypatch.setattr(discord_newsletter, 'Image', None)
+def test_artwork_lookup_budget_lets_text_send_without_images(newsletter, monkeypatch):
     newsletter.config = dict(newsletter.config, discord_movie_limit=0)
     newsletter.data['recently_added'] = {'movie': [
         {'title': f'Movie {i:03d}', 'thumb': f'/library/metadata/{i}/thumb'} for i in range(500)]}
     lookups, posts = [], []
     def get_image(self, img, **kwargs):
         lookups.append(img)
-        return (b'invalid', 'image/png') if corrupt else None
+        return None
 
     monkeypatch.setattr(discord_newsletter.pmsconnect.PmsConnect, 'get_image', get_image)
     notifier = notifiers.DISCORD()

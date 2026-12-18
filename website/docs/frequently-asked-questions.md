@@ -538,7 +538,7 @@ Examples:
 #### <a id="newsletter-discord">Q:</a> Can I post my newsletter in Discord?
 **A:** Configure a Discord notification agent, then edit your Recently Added newsletter. Under **Saving & Sending**, select that agent for **Discord Digest**. The digest posts cards to the agent's channel on the newsletter schedule. Leave HTML email enabled to keep receiving it. **Save HTML File Only** disables all delivery. **Test Newsletter** sends to the configured destinations, so use a separate Discord agent pointing to a test channel while trying it out.
 
-By default, the Discord digest lists up to 10 movies and 10 TV shows, with a strip of up to four posters per section. When both are present, grouped TV starts in a separate message so its poster strip stays together. You can change either limit (0 means unlimited) or turn off **Group TV Shows in Discord** to include individual show summaries and posters. These settings do not change the email.
+By default, the Discord digest lists up to 10 movies and 10 TV shows, with a Discord gallery of up to four posters per section. When both are present, grouped TV starts in a separate message so its gallery stays together. You can change either limit (0 means unlimited) or turn off **Group TV Shows in Discord** to include individual show summaries and posters. These settings do not change the email.
 
 If you also configure email or a regular notification agent, the newsletter history reports that destination's result. Check the Tautulli log for partial delivery and the last confirmed Discord page. Resending starts from the beginning and can duplicate messages that already arrived.
 

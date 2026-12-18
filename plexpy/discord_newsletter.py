@@ -1,12 +1,6 @@
 import re
-from io import BytesIO
 from itertools import islice
 from urllib.parse import quote
-
-try:
-    from PIL import Image, ImageOps
-except ImportError:
-    Image = ImageOps = None
 
 from plexpy import helpers, logger, pmsconnect
 from plexpy.lock import TimedLock
@@ -142,39 +136,15 @@ def _poster(server, files, thumb, title):
 
 
 def _poster_gallery(server, files, items):
-    items = islice(items, _ARTWORK_ATTEMPTS)
-    if Image is None:
-        for item in items:
-            poster = _poster(server, files, item.get('thumb'), item['title'])
-            if poster:
-                return {'type': _MEDIA_GALLERY, 'items': [poster]}
-        return None
-
-    tiles, titles = [], []
-    for item in items:
-        content = _poster_image(server, item.get('thumb'))
-        if not content:
-            continue
-        try:
-            with Image.open(BytesIO(content), formats=['PNG']) as image:
-                if image.width > 1024 or image.height > 1024:
-                    continue
-                tiles.append(ImageOps.contain(image.convert('RGBA'), (112, 168)))
-        except (OSError, ValueError, Image.DecompressionBombError):
-            continue
-        titles.append(item['title'])
-        if len(tiles) == 4:
-            break
-    if tiles:
-        gap = 4
-        strip = Image.new('RGB', (112 * len(tiles) + gap * (len(tiles) - 1), 168), '#25262a')
-        for index, tile in enumerate(tiles):
-            x = index * (112 + gap) + (112 - tile.width) // 2
-            strip.paste(tile, (x, (168 - tile.height) // 2), tile)
-        output = BytesIO()
-        strip.save(output, format='PNG')
-        poster = _attach_poster(files, output.getvalue(), ', '.join(titles))
-        return {'type': _MEDIA_GALLERY, 'items': [poster]}
+    posters = []
+    for item in islice(items, _ARTWORK_ATTEMPTS):
+        poster = _poster(server, files, item.get('thumb'), item['title'])
+        if poster:
+            posters.append(poster)
+            if len(posters) == 4:
+                break
+    if posters:
+        return {'type': _MEDIA_GALLERY, 'items': posters}
 
 
 def _card_line(card, link_key, plex_web_url, identifier):

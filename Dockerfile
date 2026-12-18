@@ -4,16 +4,12 @@ LABEL maintainer="Tautulli"
 
 ARG BRANCH
 ARG COMMIT
-ARG TARGETARCH
 
 ENV TAUTULLI_DOCKER=True
 ENV TZ=UTC
 
 WORKDIR /app
 COPY . /app
-RUN if [ "$TARGETARCH" != "arm" ]; then \
-      pip install --no-cache-dir --only-binary=:all: "$(grep '^Pillow==' requirements.txt)"; \
-    fi
 RUN \
   groupadd -g 1000 tautulli && \
   useradd -u 1000 -g 1000 tautulli && \

@@ -1,6 +1,5 @@
 pytest==9.2.0
 cryptography==51.0.1
-Pillow==13.0.0
 ruff==0.17.6
 # CI runs the browser tests on one Python version
 playwright==1.63.0; python_version == "3.14"
