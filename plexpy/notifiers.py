@@ -1170,10 +1170,15 @@ class DISCORD(Notifier):
                        }
 
     def embed_color(self):
-        match = re.fullmatch(r'#([0-9a-fA-F]{3}){1,2}', self.config['color'] or '')
+        """Return the configured Discord accent color, if valid."""
+        match = re.fullmatch(
+            r'#([0-9a-fA-F]{3}){1,2}', self.config['color'] or '',
+        )
         if match:
             color = match[0][1:]
-            return helpers.hex_to_int(''.join(c * 2 for c in color) if len(color) == 3 else color)
+            if len(color) == 3:
+                color = ''.join(c * 2 for c in color)
+            return helpers.hex_to_int(color)
 
     def agent_notify(self, subject='', body='', action='', **kwargs):
         if self.config['incl_subject']:
@@ -1246,6 +1251,11 @@ class DISCORD(Notifier):
         return self.send_webhook(data, files)
 
     def send_webhook(self, data, files=None, *, with_components=False):
+        """Post Discord JSON or multipart data and wait for confirmation.
+
+        Apply the configured webhook identity. Request component support
+        only when the caller provides a component-based message.
+        """
         if self.config['username']:
             data['username'] = self.config['username']
         if self.config['avatar_url']:
