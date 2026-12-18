@@ -28,10 +28,12 @@ from mako import exceptions
 import plexpy
 from plexpy import common
 from plexpy import database
+from plexpy import discord_newsletter
 from plexpy import helpers
 from plexpy import libraries
 from plexpy import logger
 from plexpy import newsletter_handler
+from plexpy import notifiers
 from plexpy import pmsconnect
 from plexpy.notifiers import send_notification, EMAIL
 
@@ -219,6 +221,12 @@ def set_newsletter_config(newsletter_id=None, **kwargs):
     email_config = {k[len(email_config_prefix):]: kwargs.pop(k)
                     for k in list(kwargs.keys()) if k.startswith(email_config_prefix)}
 
+    for key in ('discord_movie_limit', 'discord_show_limit'):
+        if key in newsletter_config:
+            value = str(newsletter_config[key]).strip()
+            if not re.fullmatch(r'[0-9]+', value):
+                return False
+
     for cfg in newsletter['config']:
         if cfg in newsletter_config:
             newsletter['config'][cfg] = newsletter_config[cfg]
@@ -361,6 +369,7 @@ class Newsletter(object):
 
         self.email_msg_id = email_msg_id
         self.email_reply_msg_id = email_reply_msg_id
+        self.email_sent = False
 
         self.newsletter_id = newsletter_id
         self.newsletter_id_name = newsletter_id_name or ''
@@ -554,7 +563,7 @@ class Newsletter(object):
             email_reply_msg_id = self.email_reply_msg_id if self.config['threaded'] else None
 
             if self.email_config['notifier_id']:
-                return send_notification(
+                self.email_sent = send_notification(
                     notifier_id=self.email_config['notifier_id'],
                     subject=self.subject_formatted,
                     body=newsletter_stripped,
@@ -565,13 +574,14 @@ class Newsletter(object):
 
             else:
                 email = EMAIL(config=self.email_config)
-                return email.notify(
+                self.email_sent = email.notify(
                     subject=self.subject_formatted,
                     body=newsletter_stripped,
                     plaintext=plaintext,
                     msg_id=self.email_msg_id,
                     reply_msg_id=email_reply_msg_id
                 )
+            return self.email_sent
         elif self.config['notifier_id']:
             return send_notification(
                     notifier_id=self.config['notifier_id'],
@@ -714,10 +724,42 @@ class RecentlyAdded(Newsletter):
     NAME = 'Recently Added'
     _DEFAULT_CONFIG = Newsletter._DEFAULT_CONFIG.copy()
     _DEFAULT_CONFIG['incl_libraries'] = []
+    _DEFAULT_CONFIG['discord_notifier_id'] = 0
+    _DEFAULT_CONFIG['discord_movie_limit'] = 10
+    _DEFAULT_CONFIG['discord_show_limit'] = 10
+    _DEFAULT_CONFIG['discord_group_tv'] = 1
     _DEFAULT_SUBJECT = 'Recently Added to {server_name}! ({end_date})'
     _DEFAULT_BODY = 'View the newsletter here: {newsletter_url}'
     _DEFAULT_MESSAGE = ''
     _TEMPLATE = 'recently_added.html'
+
+    def _send(self):
+        primary_success = super()._send()
+        notifier_id = self.config['discord_notifier_id']
+        if not notifier_id:
+            return primary_success
+
+        discord_success = False
+        try:
+            notifier = notifiers.get_notifier_config(notifier_id, load_config_options=False)
+            if not notifier or notifier['agent_name'] != 'discord' or not notifier['config']['hook']:
+                logger.error("Tautulli Newsletters :: No usable Discord notification agent for newsletter %s.",
+                             self.newsletter_id)
+            else:
+                discord_success = discord_newsletter.send(self, notifiers.DISCORD(config=notifier['config']))
+        except Exception:
+            logger.exception("Tautulli Newsletters :: Discord digest failed for newsletter %s.", self.newsletter_id)
+
+        # History reports the primary destination when one is configured.
+        if self.config['formatted'] or self.config['notifier_id']:
+            if bool(primary_success) != bool(discord_success):
+                primary = 'email' if self.config['formatted'] else 'primary notification'
+                logger.warning("Tautulli Newsletters :: Partial delivery for newsletter %s: %s %s; Discord digest %s. "
+                               "Sending again can duplicate delivered messages.", self.newsletter_id,
+                               primary, 'sent' if primary_success else 'failed',
+                               'sent' if discord_success else 'incomplete')
+            return primary_success
+        return discord_success
 
     def _get_recently_added(self, media_type=None):
         from plexpy.notification_handler import format_group_index

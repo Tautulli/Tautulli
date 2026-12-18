@@ -1169,6 +1169,12 @@ class DISCORD(Notifier):
                        'music_provider': ''
                        }
 
+    def embed_color(self):
+        match = re.fullmatch(r'#([0-9a-fA-F]{3}){1,2}', self.config['color'] or '')
+        if match:
+            color = match[0][1:]
+            return helpers.hex_to_int(''.join(c * 2 for c in color) if len(color) == 3 else color)
+
     def agent_notify(self, subject='', body='', action='', **kwargs):
         if self.config['incl_subject']:
             text = subject + '\r\n' + body
@@ -1176,10 +1182,6 @@ class DISCORD(Notifier):
             text = body
 
         data = {'content': text}
-        if self.config['username']:
-            data['username'] = self.config['username']
-        if self.config['avatar_url']:
-            data['avatar_url'] = self.config['avatar_url']
         if self.config['tts']:
             data['tts'] = True
 
@@ -1214,12 +1216,9 @@ class DISCORD(Notifier):
                           'timestamp': pretty_metadata.parameters['utctime']
                           }
 
-            if self.config['color']:
-                hex_match = re.match(r'^#([0-9a-fA-F]{3}){1,2}$', self.config['color'])
-                if hex_match:
-                    hex = hex_match.group(0).lstrip('#')
-                    hex = ''.join(h * 2 for h in hex) if len(hex) == 3 else hex
-                    attachment['color'] = helpers.hex_to_int(hex)
+            color = self.embed_color()
+            if color is not None:
+                attachment['color'] = color
 
             if self.config['incl_thumbnail']:
                 attachment['thumbnail'] = {'url': 'attachment://{}'.format(image[0]) if image else poster_url}
@@ -1244,7 +1243,16 @@ class DISCORD(Notifier):
 
             data['embeds'] = [attachment]
 
+        return self.send_webhook(data, files)
+
+    def send_webhook(self, data, files=None, *, with_components=False):
+        if self.config['username']:
+            data['username'] = self.config['username']
+        if self.config['avatar_url']:
+            data['avatar_url'] = self.config['avatar_url']
         params = {'wait': True}
+        if with_components:
+            params['with_components'] = 'true'
 
         if files:
             files['payload_json'] = (None, json.dumps(data), 'application/json')

@@ -46,6 +46,7 @@ parts:
     stage-packages:
       - python3
       - python3-cryptography
+      - python3-pil
     build-packages:
       - git
       - python3

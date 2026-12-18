@@ -1,6 +1,7 @@
 cryptography==51.0.1
 importlib-metadata==10.2.0
 importlib-resources==7.1.0
+Pillow==13.0.0
 pyinstaller==6.19.0
 
 pyobjc-core==13.1; platform_system == "Darwin"

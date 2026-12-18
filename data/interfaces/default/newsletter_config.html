@@ -3,11 +3,15 @@
     import json
     from plexpy import notifiers
     from plexpy.helpers import anon_url, checked, json_dumps_for_html
+%>
 
+<%
     all_notifiers = sorted(notifiers.get_notifiers(), key=lambda k: (k['agent_label'].lower(), k['friendly_name'], k['id']))
     email_notifiers = [n for n in all_notifiers if n['agent_name'] == 'email']
     email_notifiers = [{'id': 0, 'agent_label': 'New Email Configuration', 'friendly_name': ''}] + email_notifiers
     other_notifiers = [{'id': 0, 'agent_label': 'Select a Notification Agent', 'friendly_name': ''}] + all_notifiers
+    discord_notifiers = [n for n in all_notifiers if n['agent_name'] == 'discord']
+    discord_notifier_id = newsletter['config'].get('discord_notifier_id', 0)
 %>
 
 <div class="modal-dialog" role="document">
@@ -225,6 +229,36 @@
                                 </div>
                                 <div class="col-md-12 modal-config-section" id="newsletter_agent_options">
                                     <label>Sending</label>
+                                    % if 'discord_notifier_id' in newsletter['config']:
+                                    <div class="form-group">
+                                        <label for="newsletter_config_discord_notifier_id">Discord Digest</label>
+                                        <select class="form-control" id="newsletter_config_discord_notifier_id" name="newsletter_config_discord_notifier_id" autocomplete="off">
+                                            <option value="0">Disabled</option>
+                                            % if discord_notifier_id and not any(n['id'] == discord_notifier_id for n in discord_notifiers):
+                                            <option value="${discord_notifier_id}" selected>Unavailable Discord agent (${discord_notifier_id})</option>
+                                            % endif
+                                            % for notifier in discord_notifiers:
+                                            <option value="${notifier['id']}" ${'selected' if notifier['id'] == discord_notifier_id else ''}>${notifier['friendly_name'] or notifier['agent_label']} (${notifier['id']})</option>
+                                            % endfor
+                                        </select>
+                                        <p class="help-block">Post a compact watchlist with movie posters in Discord without replacing the email. Testing the newsletter also posts to the selected Discord channel.</p>
+                                    </div>
+                                    % for kind, label in (('movie', 'Movies'), ('show', 'TV Shows')):
+                                    <% limit_key = 'discord_' + kind + '_limit' %>
+                                    <div class="form-group">
+                                        <label for="newsletter_config_${limit_key}">Maximum ${label} in Discord</label>
+                                        <input type="number" class="form-control" id="newsletter_config_${limit_key}" name="newsletter_config_${limit_key}" min="0" step="1" value="${newsletter['config'][limit_key]}">
+                                        <p class="help-block">Default: 10. Set to 0 for no limit. This does not affect the email.</p>
+                                    </div>
+                                    % endfor
+                                    <div class="checkbox">
+                                        <label>
+                                            <input type="checkbox" data-id="newsletter_config_discord_group_tv" class="checkboxes" value="1" autocomplete="off" ${checked(newsletter['config']['discord_group_tv'])}> Group TV Shows in Discord
+                                        </label>
+                                        <input type="hidden" id="newsletter_config_discord_group_tv" name="newsletter_config_discord_group_tv" value="${newsletter['config']['discord_group_tv']}">
+                                        <p class="help-block">Use a compact list with one line per show. Turn off to include individual show summaries and posters.</p>
+                                    </div>
+                                    % endif
                                     <div class="checkbox">
                                         <label>
                                             <input type="checkbox" id="newsletter_config_formatted_checkbox" data-id="newsletter_config_formatted" class="checkboxes" value="1" autocomplete="off" ${checked(newsletter['config']['formatted'])}> Send Newsletter as an HTML Formatted Email
