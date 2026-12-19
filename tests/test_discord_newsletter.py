@@ -377,7 +377,7 @@ def test_discord_agent_selection_is_saved_and_rendered(app_db, monkeypatch):
     template_dir = Path(__file__).resolve().parents[1] / 'data' / 'interfaces' / 'default'
     template = TemplateLookup(directories=[str(template_dir)], default_filters=['unicode', 'h'])
     html = template.get_template('newsletter_config.html').render(newsletter=config, http_root='/')
-    discord_select = html.split('id="newsletter_config_discord_notifier_id"', 1)[1].split('</select>', 1)[0]
+    discord_select = html.split('id="newsletter_discord_agent"', 1)[1].split('</select>', 1)[0]
     assert '<option value="7" selected>Test Channel (7)</option>' in discord_select
     assert 'value="8"' not in discord_select
     assert 'Maximum Movies in Discord' in html and 'Group TV Shows in Discord' in html

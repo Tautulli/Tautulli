@@ -229,41 +229,11 @@
                                 </div>
                                 <div class="col-md-12 modal-config-section" id="newsletter_agent_options">
                                     <label>Sending</label>
-                                    % if 'discord_notifier_id' in newsletter['config']:
-                                    <div class="form-group">
-                                        <label for="newsletter_config_discord_notifier_id">Discord Digest</label>
-                                        <select class="form-control" id="newsletter_config_discord_notifier_id" name="newsletter_config_discord_notifier_id" autocomplete="off">
-                                            <option value="0">Disabled</option>
-                                            % if discord_notifier_id and not any(n['id'] == discord_notifier_id for n in discord_notifiers):
-                                            <option value="${discord_notifier_id}" selected>Unavailable Discord agent (${discord_notifier_id})</option>
-                                            % endif
-                                            % for notifier in discord_notifiers:
-                                            <option value="${notifier['id']}" ${'selected' if notifier['id'] == discord_notifier_id else ''}>${notifier['friendly_name'] or notifier['agent_label']} (${notifier['id']})</option>
-                                            % endfor
-                                        </select>
-                                        <p class="help-block">Post a compact watchlist with movie posters in Discord without replacing the email. Testing the newsletter also posts to the selected Discord channel.</p>
-                                    </div>
-                                    % for kind, label in (('movie', 'Movies'), ('show', 'TV Shows')):
-                                    <% limit_key = 'discord_' + kind + '_limit' %>
-                                    <div class="form-group">
-                                        <label for="newsletter_config_${limit_key}">Maximum ${label} in Discord</label>
-                                        <input type="number" class="form-control" id="newsletter_config_${limit_key}" name="newsletter_config_${limit_key}" min="0" step="1" value="${newsletter['config'][limit_key]}">
-                                        <p class="help-block">Default: 10. Set to 0 for no limit. This does not affect the email.</p>
-                                    </div>
-                                    % endfor
                                     <div class="checkbox">
                                         <label>
-                                            <input type="checkbox" data-id="newsletter_config_discord_group_tv" class="checkboxes" value="1" autocomplete="off" ${checked(newsletter['config']['discord_group_tv'])}> Group TV Shows in Discord
+                                            <input type="checkbox" id="newsletter_config_formatted_checkbox" data-id="newsletter_config_formatted" class="checkboxes" value="1" autocomplete="off" ${checked(newsletter['config']['formatted'])}> Send HTML Email
                                         </label>
-                                        <input type="hidden" id="newsletter_config_discord_group_tv" name="newsletter_config_discord_group_tv" value="${newsletter['config']['discord_group_tv']}">
-                                        <p class="help-block">Use a compact list with one line per show. Turn off to include individual show summaries and posters.</p>
-                                    </div>
-                                    % endif
-                                    <div class="checkbox">
-                                        <label>
-                                            <input type="checkbox" id="newsletter_config_formatted_checkbox" data-id="newsletter_config_formatted" class="checkboxes" value="1" autocomplete="off" ${checked(newsletter['config']['formatted'])}> Send Newsletter as an HTML Formatted Email
-                                        </label>
-                                        <p class="help-block">Enable to send the newsletter as an HTML formatted Email. Disable to only send a subject and body message to a different notification agent.</p>
+                                        <p class="help-block">Send the full newsletter by email.</p>
                                         <input type="hidden" id="newsletter_config_formatted" name="newsletter_config_formatted" value="${newsletter['config']['formatted']}">
                                     </div>
                                     <div class="form-group" id="email_notifier_select">
@@ -297,7 +267,7 @@
                                         </p>
                                     </div>
                                     <div class="form-group" id="other_notifier_select">
-                                        <label for="newsletter_config_notifier_id">Notification Agent</label>
+                                        <label for="newsletter_config_notifier_id">Plain-Text Notification Agent (Optional)</label>
                                         <div class="row">
                                             <div class="col-md-12">
                                                 <select class="form-control" id="newsletter_config_notifier_id" name="newsletter_config_notifier_id" autocomplete="off">
@@ -417,6 +387,48 @@
                                         % endfor
                                         <input type="hidden" id="newsletter_email_html_support" name="newsletter_email_html_support" value="1">
                                     </div>
+                                    % if 'discord_notifier_id' in newsletter['config']:
+                                    <div class="checkbox">
+                                        <label>
+                                            <input type="checkbox" id="newsletter_discord_enabled" autocomplete="off" ${checked(discord_notifier_id)} ${'disabled' if not discord_notifiers and not discord_notifier_id else ''}> Send Discord Digest
+                                        </label>
+                                        % if not discord_notifiers and not discord_notifier_id:
+                                        <p class="help-block">Add a Discord notification agent to enable this option.</p>
+                                        % else:
+                                        <p class="help-block">Post a compact watchlist to Discord, with or without email. Test Newsletter also posts to the selected channel.</p>
+                                        % endif
+                                    </div>
+                                    <input type="hidden" id="newsletter_config_discord_notifier_id" name="newsletter_config_discord_notifier_id" value="${discord_notifier_id}">
+                                    <fieldset id="newsletter_discord_options" ${'hidden disabled' if not discord_notifier_id else ''}>
+                                        <div class="form-group">
+                                            <label for="newsletter_discord_agent">Discord Notification Agent</label>
+                                            <select class="form-control" id="newsletter_discord_agent" autocomplete="off">
+                                                <option value="0">Select a Discord Notification Agent</option>
+                                                % if discord_notifier_id and not any(n['id'] == discord_notifier_id for n in discord_notifiers):
+                                                <option value="${discord_notifier_id}" selected>Unavailable Discord agent (${discord_notifier_id})</option>
+                                                % endif
+                                                % for notifier in discord_notifiers:
+                                                <option value="${notifier['id']}" ${'selected' if notifier['id'] == discord_notifier_id else ''}>${notifier['friendly_name'] or notifier['agent_label']} (${notifier['id']})</option>
+                                                % endfor
+                                            </select>
+                                        </div>
+                                        % for kind, label in (('movie', 'Movies'), ('show', 'TV Shows')):
+                                        <% limit_key = 'discord_' + kind + '_limit' %>
+                                        <div class="form-group">
+                                            <label for="newsletter_config_${limit_key}">Maximum ${label} in Discord</label>
+                                            <input type="number" class="form-control" id="newsletter_config_${limit_key}" name="newsletter_config_${limit_key}" min="0" step="1" value="${newsletter['config'][limit_key]}">
+                                            <p class="help-block">Default: 10. Set to 0 for no limit. This does not affect the email.</p>
+                                        </div>
+                                        % endfor
+                                        <div class="checkbox">
+                                            <label>
+                                                <input type="checkbox" data-id="newsletter_config_discord_group_tv" class="checkboxes" value="1" autocomplete="off" ${checked(newsletter['config']['discord_group_tv'])}> Group TV Shows in Discord
+                                            </label>
+                                            <input type="hidden" id="newsletter_config_discord_group_tv" name="newsletter_config_discord_group_tv" value="${newsletter['config']['discord_group_tv']}">
+                                            <p class="help-block">Use a compact list with one line per show. Turn off to include individual show summaries and posters.</p>
+                                        </div>
+                                    </fieldset>
+                                    % endif
                                 </div>
                             </div>
                         </div>
@@ -647,6 +659,23 @@
 
     initConfigCheckbox('#newsletter_config_save_only_checkbox', '#newsletter_agent_options', true);
 
+    function toggleDiscordOptions() {
+        var enabled = $('#newsletter_discord_enabled').is(':checked');
+        $('#newsletter_discord_options').prop({hidden: !enabled, disabled: !enabled});
+        $('#newsletter_config_discord_notifier_id').val(enabled ? $('#newsletter_discord_agent').val() : '0');
+    }
+    $('#newsletter_discord_enabled, #newsletter_discord_agent').change(toggleDiscordOptions);
+    toggleDiscordOptions();
+
+    function validateDiscordAgent() {
+        if (!$('#newsletter_config_save_only_checkbox').is(':checked') &&
+            $('#newsletter_discord_enabled').is(':checked') && $('#newsletter_discord_agent').val() === '0') {
+            showMsg('<i class="fa fa-times"></i> Select a Discord notification agent or turn off Send Discord Digest.', false, true, 5000, true);
+            return false;
+        }
+        return true;
+    }
+
     function toggleEmailSelect () {
         if ($('#newsletter_config_formatted_checkbox').is(':checked')) {
             $('#newsletter_body').hide();
@@ -817,7 +846,7 @@
         if ($('#custom_cron').val() === '0'){
             $("#cron_value").val(cron_widget.cron('value'));
         }
-        if (validateFilename() && validateIDName()){
+        if (validateFilename() && validateIDName() && validateDiscordAgent()){
             doAjaxCall('set_newsletter_config', $(this), 'tabs', true, true, saveCallback);
         }
     }
@@ -842,11 +871,15 @@
     });
 
     $('#preview_newsletter').click(function () {
-        doAjaxCall('set_newsletter_config', $(this), 'tabs', true, false, previewNewsletter);
+        if (validateDiscordAgent()) {
+            doAjaxCall('set_newsletter_config', $(this), 'tabs', true, false, previewNewsletter);
+        }
     });
 
     $('#test_newsletter').click(function () {
-        doAjaxCall('set_newsletter_config', $(this), 'tabs', true, false, sendTestNewsletter);
+        if (validateDiscordAgent()) {
+            doAjaxCall('set_newsletter_config', $(this), 'tabs', true, false, sendTestNewsletter);
+        }
     });
 
     function previewNewsletter() {

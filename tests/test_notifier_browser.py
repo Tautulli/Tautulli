@@ -5,6 +5,7 @@ Playwright is missing.
 """
 
 import sqlite3
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -151,3 +152,37 @@ def test_a_failed_ace_load_leaves_the_textarea(server, page):
 
     assert page.locator(".editor-container").count() == 0
     assert page.locator("#on_play_body").is_visible()
+
+
+def test_discord_newsletter_settings_follow_the_delivery_checkbox(server, page):
+    page.goto(server["url"] + "/settings")
+    agent = page.evaluate("() => new Promise(done => $.post('add_notifier_config', {agent_id: 20}, done))")
+    newsletter = page.evaluate("() => new Promise(done => $.post('add_newsletter_config', {agent_id: 0}, done))")
+    page.evaluate("id => loadNewsletterConfig(id)", newsletter["newsletter_id"])
+    page.wait_for_selector("#newsletter-config-modal.in")
+    page.click('a[href="#tabs-newsletter_saving_sending"]')
+
+    email = page.get_by_label("Send HTML Email", exact=True)
+    discord = page.get_by_label("Send Discord Digest", exact=True)
+    agent_select = page.get_by_label("Discord Notification Agent", exact=True)
+    movie_limit = page.get_by_label("Maximum Movies in Discord", exact=True)
+    assert email.is_checked() and not discord.is_checked()
+    assert agent_select.is_hidden() and movie_limit.is_hidden()
+
+    discord.check()
+    assert agent_select.is_visible() and email.is_checked()
+    agent_select.select_option(str(agent["notifier_id"]))
+    movie_limit.fill("6")
+    discord.uncheck()
+    assert agent_select.is_hidden() and movie_limit.is_hidden()
+    assert page.input_value("#newsletter_config_discord_notifier_id") == "0"
+
+    discord.check()
+    assert agent_select.input_value() == str(agent["notifier_id"])
+    assert movie_limit.input_value() == "6"
+    with page.expect_request("**/set_newsletter_config") as saved:
+        page.click("#save-newsletter-item")
+    payload = parse_qs(saved.value.post_data)
+    assert payload["newsletter_config_formatted"] == ["1"]
+    assert payload["newsletter_config_discord_notifier_id"] == [str(agent["notifier_id"])]
+    assert payload["newsletter_config_discord_movie_limit"] == ["6"]
