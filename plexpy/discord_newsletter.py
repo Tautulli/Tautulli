@@ -1,3 +1,20 @@
+# -*- coding: utf-8 -*-
+
+#  This file is part of Tautulli.
+#
+#  Tautulli is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  Tautulli is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with Tautulli.  If not, see <http://www.gnu.org/licenses/>.
+
 """Build and deliver Recently Added newsletters as Discord watchlists."""
 
 import re
@@ -120,29 +137,29 @@ def _cards(recently_added, group_tv=False):
 
 def _heading(newsletter, displayed):
     """Format the date range, media totals, and any active title limits."""
-    data = newsletter.data['recently_added']
-    shows = data.get('show', [])
-    artists = data.get('artist', [])
-    episodes = sum(s['episode_count'] for show in shows for s in show['season'])
-    albums = sum(len(artist['album']) for artist in artists)
-    counts = [
-        _count(len(data['movie']), 'movie') if data.get('movie') else '',
-        (f"{_count(len(shows), 'show')} / {_count(episodes, 'episode')}"
-         if shows else ''),
-        _count(albums, 'album') if artists else '',
-        (_count(len(data['other_video']), 'other video')
-         if data.get('other_video') else ''),
-    ]
-    name = _plain(_short(newsletter.parameters['server_name'], 120))
-    start = _plain(_short(str(newsletter.parameters['start_date']), 120))
-    end = _plain(_short(str(newsletter.parameters['end_date']), 120))
-    totals = ' \u00b7 '.join(filter(None, counts))
+    params = newsletter.parameters
+    counts = []
+    if params['movie_count']:
+        counts.append(_count(params['movie_count'], 'movie'))
+    if params['show_count']:
+        shows = _count(params['show_count'], 'show')
+        episodes = _count(params['episode_count'], 'episode')
+        counts.append(f'{shows} / {episodes}')
+    if params['album_count']:
+        counts.append(_count(params['album_count'], 'album'))
+    if params['other_video_count']:
+        counts.append(_count(params['other_video_count'], 'other video'))
+    name = _plain(_short(params['server_name'], 120))
+    start = _plain(_short(str(params['start_date']), 120))
+    end = _plain(_short(str(params['end_date']), 120))
+    totals = ' \u00b7 '.join(counts)
     heading = f"## {name} Watchlist\n-# {start} - {end} \u00b7 {totals}"
-    limited = [
-        f"{len(displayed[kind])} of {_count(len(data[kind]), kind)}"
-        for kind in ('movie', 'show')
-        if len(displayed[kind]) < len(data.get(kind, []))
-    ]
+    limited = []
+    for kind in ('movie', 'show'):
+        shown = len(displayed[kind])
+        total = params[f'{kind}_count']
+        if shown < total:
+            limited.append(f'{shown} of {_count(total, kind)}')
     if limited:
         heading += '\n-# Showing ' + ' \u00b7 '.join(limited)
     return heading
@@ -245,7 +262,6 @@ def _pages(newsletter, include_links):
         'artist': 'Music', 'other_video': 'Other Video',
     }
     last_kind = None
-    section_start = 0
     page = 1
 
     group_tv = newsletter.config['discord_group_tv']
@@ -269,7 +285,6 @@ def _pages(newsletter, include_links):
         if kind != last_kind:
             heading = f"### {kind_labels[kind]}"
             components.append(_text(heading))
-            section_start = len(components)
             length += len(heading)
             last_kind = kind
 
@@ -278,7 +293,7 @@ def _pages(newsletter, include_links):
             galleries_added.add(kind)
             gallery = _poster_gallery(server, files, displayed[kind])
             if gallery:
-                components.insert(section_start, gallery)
+                components.append(gallery)
         poster = None
         if not use_gallery:
             poster = _poster(server, files, thumb, card['title'])

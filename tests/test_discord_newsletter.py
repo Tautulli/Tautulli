@@ -13,7 +13,9 @@ def newsletter(app_db, monkeypatch):
     agent = newsletters.RecentlyAdded(start_date='2026-04-27', end_date='2026-05-04')
     agent.parameters = {'server_name': 'Stillmatic', 'pms_identifier': 'test-server',
                         'pms_web_url': 'https://plex.example.test/web',
-                        'start_date': '27/04/2026', 'end_date': '04/05/2026'}
+                        'start_date': '27/04/2026', 'end_date': '04/05/2026',
+                        'movie_count': 1, 'show_count': 1, 'episode_count': 3,
+                        'album_count': 0, 'other_video_count': 0}
     agent.data['recently_added'] = {
         'movie': [{
             'title': 'Movie',
@@ -50,6 +52,7 @@ def test_sends_movie_and_tv_galleries_on_separate_pages(newsletter, monkeypatch,
     movies = newsletter.data['recently_added']['movie']
     movies.extend({'title': f'Movie {i}', 'thumb': f'/library/metadata/{i}/thumb', 'summary': 'x' * 1000}
                   for i in range(2, 8))
+    newsletter.parameters.update(movie_count=7, show_count=5, episode_count=15)
     images = []
     sent = []
 
@@ -111,6 +114,7 @@ def test_artwork_lookup_budget_lets_text_send_without_images(newsletter, monkeyp
     newsletter.config = dict(newsletter.config, discord_movie_limit=0)
     newsletter.data['recently_added'] = {'movie': [
         {'title': f'Movie {i:03d}', 'thumb': f'/library/metadata/{i}/thumb'} for i in range(500)]}
+    newsletter.parameters.update(movie_count=500, show_count=0, episode_count=0)
     lookups, posts = [], []
     def get_image(self, img, **kwargs):
         lookups.append(img)
@@ -174,6 +178,7 @@ def test_mixed_markdown_and_thumbnails_stay_within_page_budgets(newsletter, monk
         dict(sample, title=f'Show {i:02d}: ' + '\U0001f3ac*[]' * 40, rating_key=str(i + 100),
              thumb=f'/library/metadata/{i}/thumb', summary='A short summary.')
         for i in range(24)]}
+    newsletter.parameters.update(movie_count=0, show_count=24, episode_count=72)
     monkeypatch.setattr(discord_newsletter, '_poster_image', lambda *args: poster_png)
     seen = []
 
@@ -204,6 +209,7 @@ def test_discord_limits_and_groups_tv(newsletter, monkeypatch, movie_limit, show
     recent = newsletter.data['recently_added']
     recent['movie'] = [{'title': f'Movie {i}'} for i in range(12)]
     recent['show'] = [dict(recent['show'][0], title=f'Show {i}:') for i in range(12)]
+    newsletter.parameters.update(movie_count=12, show_count=12, episode_count=36)
     posts = []
     notifier = notifiers.DISCORD()
     monkeypatch.setattr(notifier, 'send_webhook', lambda data, files, **kwargs: posts.append(data) or True)
@@ -222,6 +228,15 @@ def test_discord_limits_and_groups_tv(newsletter, monkeypatch, movie_limit, show
     assert len(recent['movie']) == len(recent['show']) == 12
 
 
+def test_heading_uses_newsletter_totals(newsletter):
+    newsletter.parameters.update(episode_count=8, album_count=2,
+                                 other_video_count=1)
+    displayed = newsletter.data['recently_added']
+    heading = discord_newsletter._heading(newsletter, displayed)
+    expected = '1 movie \u00b7 1 show / 8 episodes \u00b7 2 albums \u00b7 1 other video'
+    assert expected in heading
+
+
 def test_single_episode_uses_episode_title_summary_and_link_key():
     show = {'title': 'Show', 'rating_key': '10', 'summary': 'Show overview',
             'season': [{'media_index': '4', 'episode_range': '03', 'episode_count': 1,
@@ -238,6 +253,7 @@ def test_long_watchlist_keeps_all_titles_without_repeating_the_intro(newsletter,
         'movie': [{'title': f'Movie {i:02d}: ' + '\u2605' * 180, 'summary': 'x' * 80}
                   for i in range(25)]
     }
+    newsletter.parameters.update(movie_count=25, show_count=0, episode_count=0)
     posts = []
     notifier = notifiers.DISCORD()
     monkeypatch.setattr(notifier, 'send_webhook', lambda data, files, **kwargs: posts.append(data) or True)
@@ -307,6 +323,38 @@ def test_email_thread_skips_discord_only_delivery_and_survives_discord_error(app
     rows = app_db.select('SELECT success, email_msg_id FROM newsletter_log ORDER BY id')
     assert [row['success'] for row in rows] == [1, 1, 1]
     assert [row['email_msg_id'] for row in rows] == [emails[0]['msg_id'], None, emails[1]['msg_id']]
+
+
+def test_discord_success_does_not_mask_email_failure_or_change_thread(app_db, monkeypatch):
+    newsletter_id = newsletters.add_newsletter_config(agent_id=0)
+    monkeypatch.setattr(newsletter_handler, 'schedule_newsletters', lambda **kwargs: None)
+    monkeypatch.setattr(newsletters.RecentlyAdded, 'retrieve_data_and_build_text', lambda self: None)
+    monkeypatch.setattr(newsletters.RecentlyAdded, '_generate_newsletter', lambda self: 'html')
+    monkeypatch.setattr(newsletters.RecentlyAdded, '_has_data', lambda self: True)
+    monkeypatch.setattr(newsletters.RecentlyAdded, '_save', lambda self: None)
+    monkeypatch.setattr(notifiers, 'get_notifier_config',
+                        lambda *args, **kwargs: {'agent_name': 'discord', 'config': {'hook': 'https://discord.invalid'}})
+    emails, digests = [], []
+
+    def send_email(self, **kwargs):
+        emails.append(kwargs)
+        return len(emails) != 2
+
+    monkeypatch.setattr(newsletters.EMAIL, 'notify', send_email)
+    monkeypatch.setattr(discord_newsletter, 'send', lambda agent, _: digests.append(agent.uuid) or True)
+    assert newsletters.set_newsletter_config(newsletter_id, newsletter_config_formatted=1,
+                                             newsletter_config_threaded=1, newsletter_config_discord_notifier_id=7)
+
+    assert newsletter_handler.notify(newsletter_id=newsletter_id, notify_action='test')
+    assert not newsletter_handler.notify(newsletter_id=newsletter_id, notify_action='test')
+    assert newsletter_handler.notify(newsletter_id=newsletter_id, notify_action='test')
+
+    first_email, failed_email, last_email = emails
+    rows = app_db.select('SELECT uuid, success, email_msg_id FROM newsletter_log ORDER BY id')
+    assert digests == [row['uuid'] for row in rows]
+    assert [row['success'] for row in rows] == [1, 0, 1]
+    assert [row['email_msg_id'] for row in rows] == [first_email['msg_id'], None, last_email['msg_id']]
+    assert failed_email['reply_msg_id'] == last_email['reply_msg_id'] == first_email['msg_id']
 
 
 def test_discord_agent_selection_is_saved_and_rendered(app_db, monkeypatch):
