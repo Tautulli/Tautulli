@@ -186,3 +186,33 @@ def test_discord_newsletter_settings_follow_the_delivery_checkbox(server, page):
     assert payload["newsletter_config_formatted"] == ["1"]
     assert payload["newsletter_config_discord_notifier_id"] == [str(agent["notifier_id"])]
     assert payload["newsletter_config_discord_movie_limit"] == ["6"]
+
+
+@pytest.mark.parametrize("limit, expected_result", [("-1", "error"), ("6", "success")])
+def test_test_newsletter_only_queues_after_a_successful_save(server, page, limit, expected_result):
+    page.goto(server["url"] + "/settings")
+    agent = page.evaluate("agent => new Promise(done => $.post('add_notifier_config', {agent_id: agent}, done))", DISCORD)
+    newsletter = page.evaluate("() => new Promise(done => $.post('add_newsletter_config', {agent_id: 0}, done))")
+    page.evaluate("id => loadNewsletterConfig(id)", newsletter["newsletter_id"])
+    page.wait_for_selector("#newsletter-config-modal.in")
+    page.click('a[href="#tabs-newsletter_saving_sending"]')
+    page.get_by_label("Send Discord Digest", exact=True).check()
+    page.get_by_label("Discord Notification Agent", exact=True).select_option(str(agent["notifier_id"]))
+    page.get_by_label("Maximum Movies in Discord", exact=True).fill(limit)
+    page.route("**/send_newsletter", lambda route: route.fulfill(json={"result": "success"}))
+    page.evaluate("""() => {
+        window.newsletterRequests = [];
+        $(document).on('ajaxSend', (_, xhr, settings) => {
+            window.newsletterRequests.push(settings.url);
+        }).on('ajaxComplete', (_, xhr, settings) => {
+            if (settings.url.endsWith('set_newsletter_config')) {
+                window.newsletterSaveResult = xhr.responseJSON.result;
+            }
+        });
+    }""")
+    page.click('a[href="#tabs-test_newsletter"]')
+    page.click("#test_newsletter")
+    page.wait_for_function("window.newsletterSaveResult")
+    assert page.evaluate("window.newsletterSaveResult") == expected_result
+    requests = page.evaluate("window.newsletterRequests")
+    assert sum(url.endswith("send_newsletter") for url in requests) == (expected_result == "success")

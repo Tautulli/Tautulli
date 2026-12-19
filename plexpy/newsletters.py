@@ -734,10 +734,15 @@ class RecentlyAdded(Newsletter):
     _TEMPLATE = 'recently_added.html'
 
     def _send(self):
-        primary_success = super()._send()
         notifier_id = self.config['discord_notifier_id']
         if not notifier_id:
-            return primary_success
+            return super()._send()
+
+        try:
+            primary_success = super()._send()
+        except Exception:
+            primary_success = False
+            logger.exception("Tautulli Newsletters :: Primary delivery failed for newsletter %s.", self.newsletter_id)
 
         discord_success = False
         try:

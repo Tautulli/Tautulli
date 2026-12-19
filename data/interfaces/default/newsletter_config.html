@@ -887,7 +887,12 @@
         window.open('newsletter_preview?newsletter_id=' + $('#newsletter_id').val());
     }
 
-    function sendTestNewsletter() {
+    function sendTestNewsletter(xhr) {
+        var saved = xhr.responseJSON;
+        if (xhr.status !== 200 || !saved || saved.result !== 'success') {
+            showMsg('<i class="fa fa-times"></i>&nbsp; Newsletter settings could not be saved. No test was sent.', false, true, 5000, true);
+            return;
+        }
         showMsg('<i class="fa fa-refresh fa-spin"></i>&nbsp; Sending Newsletter', false);
         $.ajax({
             url: 'send_newsletter',

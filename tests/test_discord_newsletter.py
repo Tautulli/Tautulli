@@ -82,11 +82,12 @@ def test_sends_movie_and_tv_galleries_on_separate_pages(newsletter, monkeypatch,
     assert first['username'] == 'Media'
     panel, = first['components']
     assert panel['accent_color'] == 0xaabbcc
-    banner, intro, movie_heading, gallery, movies = panel['components']
+    banner, intro, movie_heading, gallery, movies, movie_total = panel['components']
     tv_payload = json.loads(sent[1]['files']['payload_json'][1])
-    tv_heading, tv_gallery, shows = tv_payload['components'][0]['components']
-    assert '7 movies' in intro['content'] and '5 shows / 15 episodes' in intro['content']
-    assert intro['content'].startswith('## Recently Added to Stillmatic\n-# 27/04/2026 - 04/05/2026')
+    tv_heading, tv_gallery, shows, tv_total = tv_payload['components'][0]['components']
+    assert intro['content'] == '-# 27/04/2026 - 04/05/2026'
+    assert movie_total['content'] == '-# 7 movies'
+    assert tv_total['content'] == '-# 5 shows / 15 episodes'
     assert movie_heading['content'] == '### \U0001f3ac Recently Added Movies'
     assert tv_heading['content'] == '### \U0001f4fa Recently Added TV Shows'
     assert banner == {'type': 12, 'items': [{
@@ -222,32 +223,36 @@ def test_discord_limits_and_groups_tv(newsletter, monkeypatch, movie_limit, show
     recent = newsletter.data['recently_added']
     recent['movie'] = [{'title': f'Movie {i}'} for i in range(12)]
     recent['show'] = [dict(recent['show'][0], title=f'Show {i}:') for i in range(12)]
-    newsletter.parameters.update(movie_count=12, show_count=12, episode_count=36)
+    newsletter.parameters.update(movie_count=12, show_count=13, episode_count=52)
     posts = []
     notifier = notifiers.DISCORD()
     monkeypatch.setattr(notifier, 'send_webhook', lambda data, files, **kwargs: posts.append(data) or True)
 
     assert discord_newsletter.send(newsletter, notifier)
-    _, intro, _, movies = posts[0]['components'][0]['components']
-    tv_heading, shows = posts[1]['components'][0]['components']
+    _, intro, _, movies, movie_total = posts[0]['components'][0]['components']
+    tv_heading, shows, tv_total = posts[1]['components'][0]['components']
     assert tv_heading['content'] == '### \U0001f4fa Recently Added TV Shows'
     assert movies['content'].splitlines() == [f'- **Movie {i}**' for i in range(expected_movies)]
     lines = shows['content'].splitlines()
     assert len(lines) == expected_shows
     assert all(f'Show {i}:' in line and 'S05E01,04-05' in line for i, line in enumerate(lines))
-    assert '12 movies' in intro['content']
-    showing = '10 of 12 movies \u00b7 10 of 12 shows' if expected_movies == 10 else '3 of 12 shows'
-    assert f'Showing {showing}' in intro['content']
+    assert intro['content'] == '-# 27/04/2026 - 04/05/2026'
+    assert movie_total['content'] == ('-# Showing 10 of 12 movies' if expected_movies == 10 else '-# 12 movies')
+    assert tv_total['content'] == f'-# Showing {expected_shows} of 13 shows / 52 episodes'
     assert len(recent['movie']) == len(recent['show']) == 12
 
 
-def test_heading_uses_newsletter_totals(newsletter):
-    newsletter.parameters.update(episode_count=8, album_count=2,
-                                 other_video_count=1)
-    displayed = newsletter.data['recently_added']
-    heading = discord_newsletter._heading(newsletter, displayed)
-    expected = '1 movie \u00b7 1 show / 8 episodes \u00b7 2 albums \u00b7 1 other video'
-    assert expected in heading
+def test_section_totals_precede_next_category_on_same_page(newsletter):
+    newsletter.config['discord_group_tv'] = 0
+    newsletter.parameters.update(episode_count=8)
+    newsletter.data['recently_added']['movie'][0].pop('thumb')
+    [(parts, _)] = list(discord_newsletter._pages(newsletter, include_links=False))
+    _, intro, _, movie, movie_total, tv_heading, show, tv_total = parts
+    assert intro['content'] == '-# 27/04/2026 - 04/05/2026'
+    assert '**Movie**' in movie['content'] and '**Show**' in show['content']
+    assert movie_total['content'] == '-# 1 movie'
+    assert tv_heading['content'] == '### \U0001f4fa Recently Added TV Shows'
+    assert tv_total['content'] == '-# 1 show / 8 episodes'
 
 
 def test_single_episode_uses_episode_title_summary_and_link_key():
@@ -277,9 +282,11 @@ def test_long_watchlist_keeps_all_titles_without_repeating_the_intro(newsletter,
     assert discord_newsletter.send(newsletter, notifier)
     panels = [post['components'][0]['components'] for post in posts]
     assert len(panels) > 1
-    assert '25 movies' in panels[0][1]['content']
-    assert panels[0][1]['content'].endswith("\n\nHere's what's new on Stillmatic!")
-    assert all(f'continued {i}' in panel[0]['content'] and '25 movies' not in panel[0]['content']
+    assert panels[0][1]['content'] == "-# 27/04/2026 - 04/05/2026\n\nHere's what's new on Stillmatic!"
+    assert panels[-1][-1]['content'] == '-# 25 movies'
+    assert not any(part.get('content') == '-# 25 movies' for panel in panels[:-1] for part in panel)
+    assert all(f'continued {i}' in panel[0]['content'] and
+               not any("Here's what's new" in part.get('content', '') for part in panel)
                for i, panel in enumerate(panels[1:], 2))
     lines = [line for panel in panels for part in panel if part['type'] == 10 for line in part['content'].splitlines()
              if line.startswith('**Movie')]
@@ -342,7 +349,8 @@ def test_email_thread_skips_discord_only_delivery_and_survives_discord_error(app
     assert [row['email_msg_id'] for row in rows] == [emails[0]['msg_id'], None, emails[1]['msg_id']]
 
 
-def test_discord_success_does_not_mask_email_failure_or_change_thread(app_db, monkeypatch):
+@pytest.mark.parametrize('raises', [False, True], ids=['returns-false', 'raises'])
+def test_discord_success_does_not_mask_email_failure_or_change_thread(app_db, monkeypatch, raises, caplog):
     newsletter_id = newsletters.add_newsletter_config(agent_id=0)
     monkeypatch.setattr(newsletter_handler, 'schedule_newsletters', lambda **kwargs: None)
     monkeypatch.setattr(newsletters.RecentlyAdded, 'retrieve_data_and_build_text', lambda self: None)
@@ -355,6 +363,8 @@ def test_discord_success_does_not_mask_email_failure_or_change_thread(app_db, mo
 
     def send_email(self, **kwargs):
         emails.append(kwargs)
+        if raises and len(emails) == 2:
+            raise RuntimeError('SMTP connection closed during cleanup')
         return len(emails) != 2
 
     monkeypatch.setattr(newsletters.EMAIL, 'notify', send_email)
@@ -372,6 +382,8 @@ def test_discord_success_does_not_mask_email_failure_or_change_thread(app_db, mo
     assert [row['success'] for row in rows] == [1, 0, 1]
     assert [row['email_msg_id'] for row in rows] == [first_email['msg_id'], None, last_email['msg_id']]
     assert failed_email['reply_msg_id'] == last_email['reply_msg_id'] == first_email['msg_id']
+    if raises:
+        assert 'Primary delivery failed' in caplog.text
 
 
 def test_discord_agent_selection_is_saved_and_rendered(app_db, monkeypatch):

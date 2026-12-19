@@ -139,33 +139,12 @@ def _cards(recently_added, group_tv=False):
             yield kind, card, item.get('thumb'), link_key
 
 
-def _heading(newsletter, displayed):
-    """Format the date range, media totals, title limits, and custom intro."""
+def _heading(newsletter):
+    """Format the date range and custom intro."""
     params = newsletter.parameters
-    counts = []
-    if params['movie_count']:
-        counts.append(_count(params['movie_count'], 'movie'))
-    if params['show_count']:
-        shows = _count(params['show_count'], 'show')
-        episodes = _count(params['episode_count'], 'episode')
-        counts.append(f'{shows} / {episodes}')
-    if params['album_count']:
-        counts.append(_count(params['album_count'], 'album'))
-    if params['other_video_count']:
-        counts.append(_count(params['other_video_count'], 'other video'))
-    name = _plain(_short(params['server_name'], 120))
     start = _plain(_short(str(params['start_date']), 120))
     end = _plain(_short(str(params['end_date']), 120))
-    totals = ' \u00b7 '.join(counts)
-    heading = f"## Recently Added to {name}\n-# {start} - {end} \u00b7 {totals}"
-    limited = []
-    for kind in ('movie', 'show'):
-        shown = len(displayed[kind])
-        total = params[f'{kind}_count']
-        if shown < total:
-            limited.append(f'{shown} of {_count(total, kind)}')
-    if limited:
-        heading += '\n-# Showing ' + ' \u00b7 '.join(limited)
+    heading = f'-# {start} - {end}'
     message = newsletter.message_formatted
     if '<' in message and '>' in message:
         html = BeautifulSoup(message, 'html.parser')
@@ -176,6 +155,17 @@ def _heading(newsletter, displayed):
     if message:
         heading += '\n\n' + _plain(message)
     return heading
+
+
+def _section_total(kind, params, displayed):
+    key, noun = {'artist': ('album', 'album'), 'other_video': ('other_video', 'other video')}.get(kind, (kind, kind))
+    total = params[f'{key}_count']
+    summary = _count(total, noun)
+    if kind in ('movie', 'show') and len(displayed[kind]) < total:
+        summary = f'Showing {len(displayed[kind])} of {summary}'
+    if kind == 'show':
+        summary += ' / ' + _count(params['episode_count'], 'episode')
+    return f'-# {summary}'
 
 
 def _text(content):
@@ -205,7 +195,7 @@ def _poster_image(server, thumb):
         r'/library/metadata/\d+/thumb(?:/\d+)?', thumb
     ):
         return None
-    image = server.get_image(img=thumb, width=180, height=270)
+    image = server.get_image(img=thumb, width=360, height=540)
     if not image:
         return None
     content, content_type = image[0], image[1]
@@ -282,7 +272,7 @@ def _pages(newsletter, include_links):
         limit = newsletter.config[f'discord_{kind}_limit']
         stop = 10 if limit < 0 else limit or None
         displayed[kind] = displayed.get(kind, [])[:stop]
-    components = [_text(_heading(newsletter, displayed))]
+    components = [_text(_heading(newsletter))]
     files = {}
     length = len(components[0]['content'].encode('utf-16-le')) // 2
     banner = _newsletter_banner(files)
@@ -302,6 +292,10 @@ def _pages(newsletter, include_links):
         line = _card_line(card, link_key, plex_web_url, identifier)
         size = len(line.encode('utf-16-le')) // 2 + 2
         start_tv_page = grouped_tv and last_kind == 'movie'
+        if last_kind and kind != last_kind:
+            footer = _section_total(last_kind, newsletter.parameters, displayed)
+            components.append(_text(footer))
+            length += len(footer)
         page_full = (
             length + size > 3000 or len(components) >= 16 or len(files) >= 8
         )
@@ -346,6 +340,7 @@ def _pages(newsletter, include_links):
         length += size
 
     if last_kind:
+        components.append(_text(_section_total(last_kind, newsletter.parameters, displayed)))
         yield components, files
 
 
