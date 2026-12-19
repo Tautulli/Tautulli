@@ -19,8 +19,12 @@
 
 import re
 from itertools import islice
+from pathlib import Path
 from urllib.parse import quote
 
+from bs4 import BeautifulSoup
+
+import plexpy
 from plexpy import helpers, logger, pmsconnect
 from plexpy.lock import TimedLock
 
@@ -136,7 +140,7 @@ def _cards(recently_added, group_tv=False):
 
 
 def _heading(newsletter, displayed):
-    """Format the date range, media totals, and any active title limits."""
+    """Format the date range, media totals, title limits, and custom intro."""
     params = newsletter.parameters
     counts = []
     if params['movie_count']:
@@ -153,7 +157,7 @@ def _heading(newsletter, displayed):
     start = _plain(_short(str(params['start_date']), 120))
     end = _plain(_short(str(params['end_date']), 120))
     totals = ' \u00b7 '.join(counts)
-    heading = f"## {name} Watchlist\n-# {start} - {end} \u00b7 {totals}"
+    heading = f"## Recently Added to {name}\n-# {start} - {end} \u00b7 {totals}"
     limited = []
     for kind in ('movie', 'show'):
         shown = len(displayed[kind])
@@ -162,12 +166,37 @@ def _heading(newsletter, displayed):
             limited.append(f'{shown} of {_count(total, kind)}')
     if limited:
         heading += '\n-# Showing ' + ' \u00b7 '.join(limited)
+    message = newsletter.message_formatted
+    if '<' in message and '>' in message:
+        html = BeautifulSoup(message, 'html.parser')
+        for tag in html.find_all(('br', 'div', 'li', 'p')):
+            tag.insert_after(' ')
+        message = html.get_text()
+    message = _short(message, 500)
+    if message:
+        heading += '\n\n' + _plain(message)
     return heading
 
 
 def _text(content):
     """Wrap Markdown in a Discord Text Display component."""
     return {'type': _TEXT_DISPLAY, 'content': content}
+
+
+def _newsletter_banner(files):
+    filename = 'newsletter-header.png'
+    if not plexpy.PROG_DIR:
+        return None
+    path = Path(plexpy.PROG_DIR, 'data', 'interfaces', 'default', 'images', 'newsletter', filename)
+    try:
+        content = path.read_bytes()
+    except OSError:
+        return None
+    files['files[0]'] = (filename, content, 'image/png')
+    return {'type': _MEDIA_GALLERY, 'items': [{
+        'media': {'url': f'attachment://{filename}'},
+        'description': 'Tautulli Newsletter',
+    }]}
 
 
 def _poster_image(server, thumb):
@@ -255,11 +284,14 @@ def _pages(newsletter, include_links):
         displayed[kind] = displayed.get(kind, [])[:stop]
     components = [_text(_heading(newsletter, displayed))]
     files = {}
-    galleries_added = set()
     length = len(components[0]['content'].encode('utf-16-le')) // 2
+    banner = _newsletter_banner(files)
+    if banner:
+        components.insert(0, banner)
+    galleries_added = set()
     kind_labels = {
-        'movie': 'Movies', 'show': 'TV',
-        'artist': 'Music', 'other_video': 'Other Video',
+        'movie': '\U0001f3ac Recently Added Movies', 'show': '\U0001f4fa Recently Added TV Shows',
+        'artist': '\U0001f3b5 Recently Added Music', 'other_video': '\U0001f4f9 Recently Added Videos',
     }
     last_kind = None
     page = 1
@@ -285,7 +317,7 @@ def _pages(newsletter, include_links):
         if kind != last_kind:
             heading = f"### {kind_labels[kind]}"
             components.append(_text(heading))
-            length += len(heading)
+            length += len(heading.encode('utf-16-le')) // 2
             last_kind = kind
 
         use_gallery = kind == 'movie' or grouped_tv

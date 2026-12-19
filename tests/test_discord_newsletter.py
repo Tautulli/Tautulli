@@ -4,12 +4,14 @@ from pathlib import Path
 import pytest
 from mako.lookup import TemplateLookup
 
+import plexpy
 from plexpy import discord_newsletter, newsletter_handler, newsletters, notifiers
 from plexpy.lock import FakeLock
 
 
 @pytest.fixture
 def newsletter(app_db, monkeypatch):
+    monkeypatch.setattr(plexpy, 'PROG_DIR', str(Path(__file__).resolve().parents[1]))
     agent = newsletters.RecentlyAdded(start_date='2026-04-27', end_date='2026-05-04')
     agent.parameters = {'server_name': 'Stillmatic', 'pms_identifier': 'test-server',
                         'pms_web_url': 'https://plex.example.test/web',
@@ -80,16 +82,22 @@ def test_sends_movie_and_tv_galleries_on_separate_pages(newsletter, monkeypatch,
     assert first['username'] == 'Media'
     panel, = first['components']
     assert panel['accent_color'] == 0xaabbcc
-    intro, movie_heading, gallery, movies = panel['components']
+    banner, intro, movie_heading, gallery, movies = panel['components']
     tv_payload = json.loads(sent[1]['files']['payload_json'][1])
     tv_heading, tv_gallery, shows = tv_payload['components'][0]['components']
     assert '7 movies' in intro['content'] and '5 shows / 15 episodes' in intro['content']
-    assert intro['content'].startswith('## Stillmatic Watchlist\n-# 27/04/2026 - 04/05/2026')
-    assert movie_heading['content'] == '### Movies' and tv_heading['content'] == '### TV'
+    assert intro['content'].startswith('## Recently Added to Stillmatic\n-# 27/04/2026 - 04/05/2026')
+    assert movie_heading['content'] == '### \U0001f3ac Recently Added Movies'
+    assert tv_heading['content'] == '### \U0001f4fa Recently Added TV Shows'
+    assert banner == {'type': 12, 'items': [{
+        'media': {'url': 'attachment://newsletter-header.png'}, 'description': 'Tautulli Newsletter',
+    }]}
+    assert files['files[0]'][0] == 'newsletter-header.png'
+    assert files['files[0]'][1].startswith(poster_png)
     assert gallery['type'] == 12
     urls = [f'attachment://poster_{i}.png' for i in range(4)]
     assert [item['description'] for item in gallery['items']] == ['Movie', 'Movie 2', 'Movie 3', 'Movie 4']
-    assert [item['media']['url'] for item in gallery['items']] == urls
+    assert [item['media']['url'] for item in gallery['items']] == [f'attachment://poster_{i}.png' for i in range(1, 5)]
     assert '1h 49m' in movies['content'] and 'A compact tagline.' in movies['content']
     assert '\u2605\u2605\u2605\u2605\u2606' in movies['content']
     assert 'https://plex.example.test/web#!/server/test-server/details?key=%2Flibrary%2Fmetadata%2F1' in movies['content']
@@ -97,9 +105,11 @@ def test_sends_movie_and_tv_galleries_on_separate_pages(newsletter, monkeypatch,
     assert [item['description'] for item in tv_gallery['items']] == ['Show', 'Show 31', 'Show 32', 'Show 33']
     assert [item['media']['url'] for item in tv_gallery['items']] == urls
     expected_attachments = [{'id': i, 'filename': f'poster_{i}.png'} for i in range(4)]
-    assert first['attachments'] == tv_payload['attachments'] == expected_attachments
-    for submission in sent:
-        assert [submission['files'][f'files[{i}]'][1] for i in range(4)] == [poster_png] * 4
+    assert first['attachments'] == [{'id': 0, 'filename': 'newsletter-header.png'}] + [
+        {'id': i, 'filename': f'poster_{i}.png'} for i in range(1, 5)]
+    assert tv_payload['attachments'] == expected_attachments
+    for submission, start in zip(sent, (1, 0)):
+        assert [submission['files'][f'files[{i}]'][1] for i in range(start, start + 4)] == [poster_png] * 4
     assert images == ['/library/metadata/1/thumb/2', '/library/metadata/2/thumb',
                       '/library/metadata/3/thumb', '/library/metadata/4/thumb',
                       '/library/metadata/30/thumb', '/library/metadata/31/thumb',
@@ -126,8 +136,10 @@ def test_artwork_lookup_budget_lets_text_send_without_images(newsletter, monkeyp
 
     assert discord_newsletter.send(newsletter, notifier)
     assert len(lookups) == 8
-    assert all('attachments' not in post for post in posts)
-    text = '\n'.join(part['content'] for post in posts for part in post['components'][0]['components'])
+    assert posts[0]['attachments'] == [{'id': 0, 'filename': 'newsletter-header.png'}]
+    assert all('attachments' not in post for post in posts[1:])
+    text = '\n'.join(part['content'] for post in posts for part in post['components'][0]['components']
+                     if part['type'] == 10)
     assert '- **Movie 000**' in text and '- **Movie 499**' in text
 
 
@@ -189,7 +201,8 @@ def test_mixed_markdown_and_thumbnails_stay_within_page_budgets(newsletter, monk
         texts.extend(section['components'][0]['content'] for section in sections)
         assert sum(len(line.encode('utf-16-le')) // 2 for line in texts) <= 4000
         references = {section['accessory']['media']['url'] for section in sections}
-        assert references == {f'attachment://{file[0]}' for file in files.values()}
+        assert references == {f'attachment://{file[0]}' for file in files.values()
+                              if file[0] != 'newsletter-header.png'}
         for section in sections:
             line = section['components'][0]['content']
             assert '\\*\\[\\]' in line and 'https://plex.example.test/web' in line
@@ -215,9 +228,9 @@ def test_discord_limits_and_groups_tv(newsletter, monkeypatch, movie_limit, show
     monkeypatch.setattr(notifier, 'send_webhook', lambda data, files, **kwargs: posts.append(data) or True)
 
     assert discord_newsletter.send(newsletter, notifier)
-    intro, _, movies = posts[0]['components'][0]['components']
+    _, intro, _, movies = posts[0]['components'][0]['components']
     tv_heading, shows = posts[1]['components'][0]['components']
-    assert tv_heading['content'] == '### TV'
+    assert tv_heading['content'] == '### \U0001f4fa Recently Added TV Shows'
     assert movies['content'].splitlines() == [f'- **Movie {i}**' for i in range(expected_movies)]
     lines = shows['content'].splitlines()
     assert len(lines) == expected_shows
@@ -249,11 +262,14 @@ def test_single_episode_uses_episode_title_summary_and_link_key():
 
 def test_long_watchlist_keeps_all_titles_without_repeating_the_intro(newsletter, monkeypatch):
     newsletter.config = dict(newsletter.config, discord_movie_limit=0)
+    newsletter.subject, newsletter.body = 'Subject', 'Body'
+    newsletter.message = "<p>Here's what's new on <strong>{server_name}</strong>!</p>"
     newsletter.data['recently_added'] = {
         'movie': [{'title': f'Movie {i:02d}: ' + '\u2605' * 180, 'summary': 'x' * 80}
                   for i in range(25)]
     }
     newsletter.parameters.update(movie_count=25, show_count=0, episode_count=0)
+    _, _, newsletter.message_formatted = newsletter.build_text()
     posts = []
     notifier = notifiers.DISCORD()
     monkeypatch.setattr(notifier, 'send_webhook', lambda data, files, **kwargs: posts.append(data) or True)
@@ -261,10 +277,11 @@ def test_long_watchlist_keeps_all_titles_without_repeating_the_intro(newsletter,
     assert discord_newsletter.send(newsletter, notifier)
     panels = [post['components'][0]['components'] for post in posts]
     assert len(panels) > 1
-    assert '25 movies' in panels[0][0]['content']
+    assert '25 movies' in panels[0][1]['content']
+    assert panels[0][1]['content'].endswith("\n\nHere's what's new on Stillmatic!")
     assert all(f'continued {i}' in panel[0]['content'] and '25 movies' not in panel[0]['content']
                for i, panel in enumerate(panels[1:], 2))
-    lines = [line for panel in panels for part in panel for line in part['content'].splitlines()
+    lines = [line for panel in panels for part in panel if part['type'] == 10 for line in part['content'].splitlines()
              if line.startswith('**Movie')]
     assert [line.split(':', 1)[0] for line in lines] == [f'**Movie {i:02d}' for i in range(25)]
 
