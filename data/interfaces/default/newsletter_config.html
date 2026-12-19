@@ -870,15 +870,17 @@
         saveNewsletter();
     });
 
-    $('#preview_newsletter').click(function () {
+    $('#preview_newsletter, #test_newsletter').click(function () {
+        var afterSave = this.id === 'preview_newsletter' ? previewNewsletter : sendTestNewsletter;
         if (validateDiscordAgent()) {
-            doAjaxCall('set_newsletter_config', $(this), 'tabs', true, false, previewNewsletter);
-        }
-    });
-
-    $('#test_newsletter').click(function () {
-        if (validateDiscordAgent()) {
-            doAjaxCall('set_newsletter_config', $(this), 'tabs', true, false, sendTestNewsletter);
+            doAjaxCall('set_newsletter_config', $(this), 'tabs', true, false, function (xhr) {
+                var saved = xhr.responseJSON;
+                if (xhr.status === 200 && saved && saved.result === 'success') {
+                    afterSave();
+                } else {
+                    showMsg('<i class="fa fa-times"></i>&nbsp; Newsletter settings could not be saved.', false, true, 5000, true);
+                }
+            });
         }
     });
 
@@ -887,12 +889,7 @@
         window.open('newsletter_preview?newsletter_id=' + $('#newsletter_id').val());
     }
 
-    function sendTestNewsletter(xhr) {
-        var saved = xhr.responseJSON;
-        if (xhr.status !== 200 || !saved || saved.result !== 'success') {
-            showMsg('<i class="fa fa-times"></i>&nbsp; Newsletter settings could not be saved. No test was sent.', false, true, 5000, true);
-            return;
-        }
+    function sendTestNewsletter() {
         showMsg('<i class="fa fa-refresh fa-spin"></i>&nbsp; Sending Newsletter', false);
         $.ajax({
             url: 'send_newsletter',

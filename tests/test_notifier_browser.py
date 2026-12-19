@@ -189,7 +189,8 @@ def test_discord_newsletter_settings_follow_the_delivery_checkbox(server, page):
 
 
 @pytest.mark.parametrize("limit, expected_result", [("-1", "error"), ("6", "success")])
-def test_test_newsletter_only_queues_after_a_successful_save(server, page, limit, expected_result):
+@pytest.mark.parametrize("action", ["preview_newsletter", "test_newsletter"])
+def test_newsletter_action_requires_successful_save(server, page, limit, expected_result, action):
     page.goto(server["url"] + "/settings")
     agent = page.evaluate("agent => new Promise(done => $.post('add_notifier_config', {agent_id: agent}, done))", DISCORD)
     newsletter = page.evaluate("() => new Promise(done => $.post('add_newsletter_config', {agent_id: 0}, done))")
@@ -202,6 +203,7 @@ def test_test_newsletter_only_queues_after_a_successful_save(server, page, limit
     page.route("**/send_newsletter", lambda route: route.fulfill(json={"result": "success"}))
     page.evaluate("""() => {
         window.newsletterRequests = [];
+        window.open = url => window.newsletterRequests.push(url);
         $(document).on('ajaxSend', (_, xhr, settings) => {
             window.newsletterRequests.push(settings.url);
         }).on('ajaxComplete', (_, xhr, settings) => {
@@ -211,8 +213,11 @@ def test_test_newsletter_only_queues_after_a_successful_save(server, page, limit
         });
     }""")
     page.click('a[href="#tabs-test_newsletter"]')
-    page.click("#test_newsletter")
+    page.click("#" + action)
     page.wait_for_function("window.newsletterSaveResult")
     assert page.evaluate("window.newsletterSaveResult") == expected_result
     requests = page.evaluate("window.newsletterRequests")
-    assert sum(url.endswith("send_newsletter") for url in requests) == (expected_result == "success")
+    expected_url = ("newsletter_preview?newsletter_id=" + str(newsletter["newsletter_id"])
+                    if action == "preview_newsletter" else "send_newsletter")
+    assert [url for url in requests if url.startswith("newsletter_preview?") or url == "send_newsletter"] == (
+        [expected_url] if expected_result == "success" else [])
