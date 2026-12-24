@@ -1,4 +1,4 @@
-apscheduler==3.11.3
+apscheduler==3.11.4
 arrow==1.4.0
 beautifulsoup4==4.15.0
 bleach==6.4.0
