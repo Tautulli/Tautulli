@@ -1,5 +1,6 @@
 <%
     import plexpy
+    from plexpy.webauth import tautulli_login_disabled
     from plexpy import libraries, users, version
     from plexpy.helpers import anon_url
     from plexpy.notifiers import BROWSER_NOTIFIERS
@@ -70,7 +71,14 @@
 <div class="container">
     <div id="ajaxMsg" class="ajaxMsg"></div>
     % if _session['user_group'] == 'admin':
-    % if plexpy.CONFIG.CHECK_GITHUB and plexpy.UPDATE_AVAILABLE is not False:
+    <% token_bad = plexpy.plextv_token_is_bad() %>
+    <div id="token_error_bar"${'' if token_bad else ' style="display: none;"'|n}>
+        <i class="fa fa-exclamation-triangle"></i> Your Plex.tv token is no longer valid.<br>
+        Please <a href="${http_root}settings#tabs_tabs-plex_media_server" data-tab-destination="plex_media_server" data-target="sign-in-plex">fetch a new token</a>.
+    </div>
+    % if token_bad:
+    <div id="updatebar" style="display: none;"></div>
+    % elif plexpy.CONFIG.CHECK_GITHUB and plexpy.UPDATE_AVAILABLE is not False:
     <div id="updatebar" style="display: none;">
         % if plexpy.UPDATE_AVAILABLE is None:
         You are running an unknown version of Tautulli.<br />
@@ -168,7 +176,7 @@
                             % endif
                             <li role="separator" class="divider"></li>
                             <li><a href="logs"><i class="fa fa-fw fa-list-alt"></i> View Logs</a></li>
-                            <li><a href="${anon_url('https://github.com/%s/%s/wiki/Frequently-Asked-Questions' % (plexpy.CONFIG.GIT_USER, plexpy.CONFIG.GIT_REPO))}" target="_blank" rel="noreferrer"><i class="fa fa-fw fa-question-circle"></i> FAQ</a></li>
+                            <li><a href="${anon_url('https://docs.tautulli.com/frequently-asked-questions')}" target="_blank" rel="noreferrer"><i class="fa fa-fw fa-question-circle"></i> FAQ</a></li>
                             <li><a href="support"><i class="fa fa-fw fa-comment"></i> Support</a></li>
                             <li role="separator" class="divider"></li>
                             <li><a href="#" data-target="#donate-modal" data-toggle="modal"><i class="fa fa-fw fa-heart"></i> Donate</a></li>
@@ -179,8 +187,10 @@
                             <li><a href="#" id="nav-restart"><i class="fa fa-fw fa-refresh"></i> Restart</a></li>
                             <li><a href="#" id="nav-shutdown"><i class="fa fa-fw fa-power-off"></i> Shutdown</a></li>
                             % else:
+                            % if not tautulli_login_disabled():
                             <li><a href="#" data-target="#admin-login-modal" data-toggle="modal"><i class="fa fa-fw fa-lock"></i> Admin Login</a></li>
                             <li role="separator" class="divider"></li>
+                            % endif
                             % endif
                             % if _session['exp']:
                             <li><a href="${http_root}auth/logout"><i class="fa fa-fw fa-sign-out"></i> Sign Out</a></li>
@@ -202,6 +212,7 @@ ${next.headerIncludes()}
 ${next.modalIncludes()}
 
 % if _session['user_group'] != 'admin':
+% if not tautulli_login_disabled():
 <div id="admin-login-modal" class="modal fade" tabindex="-1" role="dialog" aria-labelledby="admin-login-modal">
     <div class="modal-dialog" role="document">
         <div class="modal-content">
@@ -242,6 +253,7 @@ ${next.modalIncludes()}
         </div>
     </div>
 </div>
+% endif
 % else:
 <div id="donate-modal" class="modal fade" tabindex="-1" role="dialog" aria-labelledby="donate-modal">
     <div class="modal-dialog" role="document">

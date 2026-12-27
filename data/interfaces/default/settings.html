@@ -372,10 +372,18 @@
                         </div>
                         <div class="checkbox advanced-setting">
                             <label>
+                                <input type="checkbox" id="log_login_ip" name="log_login_ip" value="1" ${config['log_login_ip']}> Unmask IP Addresses in Logs for Failed Logins
+                            </label>
+                            <p class="help-block">
+                                Unmask IP addresses for failed login attempts in the logs (e.g. for use with fail2ban). Only applies when Mask Sensitive Information in Logs is also enabled.
+                            </p>
+                        </div>
+                        <div class="checkbox advanced-setting">
+                            <label>
                                 <input type="checkbox" id="system_analytics" name="system_analytics" value="1" ${config['system_analytics']}> Send Anonymous System Analytics
                             </label>
                             <p class="help-block">Enable anonymous system analytics to help improve Tautulli. No personal information is collected. Refer to the
-                                <a href="${anon_url('https://github.com/%s/%s/wiki/Frequently-Asked-Questions#general-q21' % (plexpy.CONFIG.GIT_USER, plexpy.CONFIG.GIT_REPO))}" target="_blank" rel="noreferrer">
+                                <a href="${anon_url('https://docs.tautulli.com/frequently-asked-questions#general-q21')}" target="_blank" rel="noreferrer">
                                     FAQ
                                 </a>
                                 to see what data is being collected. You can disable this at any time.
@@ -584,6 +592,12 @@
                             </label>
                             <p class="help-block">Launch browser pointed to Tautulli on startup.</p>
                         </div>
+                        <div class="checkbox advanced-setting">
+                            <label>
+                                <input type="checkbox" name="launch_browser_http_base_url" id="launch_browser_http_base_url" value="1" ${config['launch_browser_http_base_url']}> Use Public Tautulli Domain when Launching Browser
+                            </label>
+                            <p class="help-block">Use the Public Tautulli Domain setting when launching the browser.</p>
+                        </div>
                         <div class="form-group">
                             <label for="http_port">HTTP Port</label> ${docker_msg | n}
                             <div class="row">
@@ -598,12 +612,12 @@
                             <label for="http_base_url">Public Tautulli Domain</label>
                             <div class="row">
                                 <div class="col-md-8">
-                                    <input type="text" class="form-control" id="http_base_url" name="http_base_url" value="${config['http_base_url']}" placeholder="http://mydomain.com" data-parsley-trigger="change" data-parsley-pattern="^https?:\/\/\S+$" data-parsley-errors-container="#http_base_url_error"  data-parsley-error-message="Invalid URL">
+                                    <input type="text" class="form-control" id="http_base_url" name="http_base_url" value="${config['http_base_url']}" placeholder="https://mydomain.com" data-parsley-trigger="change" data-parsley-pattern="^https?:\/\/\S+$" data-parsley-errors-container="#http_base_url_error"  data-parsley-error-message="Invalid URL">
                                 </div>
                                 <div id="http_base_url_error" class="alert alert-danger settings-alert" role="alert"></div>
                             </div>
                             <p class="help-block">
-                                Set your public Tautulli domain for self-hosted notification images and newsletters. (e.g. http://mydomain.com)
+                                Set your public Tautulli domain for self-hosted notification images and newsletters. (e.g. https://mydomain.com)
                             </p>
                         </div>
                         <div class="form-group advanced-setting">
@@ -628,7 +642,7 @@
                                     <select class="form-control" id="x_frame_options" name="x_frame_options">
                                         <option value="SAMEORIGIN" ${'selected' if config['x_frame_options'] == 'SAMEORIGIN' else ''}>SAMEORIGIN (Default)</option>
                                         <option value="DENY" ${'selected' if config['x_frame_options'] == 'DENY' else ''}>DENY</option>
-                                        <option value="*" ${'selected' if config['x_frame_options'] == 'ALLOWALL' else ''}>ALLOWALL</option>
+                                        <option value="*" ${'selected' if config['x_frame_options'] in ('', '*') else ''}>ALLOWALL</option>
                                     </select>
                                 </div>
                             </div>
@@ -717,32 +731,38 @@
 
                         <p class="help-block">Note: Authentication changes require a restart.</p>
                         <div class="form-group">
-                            <label for="http_username">HTTP Username</label>
+                            <label for="http_username">Admin Username</label>
                             <div class="row">
                                 <div class="col-md-4">
                                     <input type="text" class="form-control auth-settings" id="http_username" name="http_username" value="${config['http_username']}" size="30">
                                 </div>
                             </div>
-                            <p class="help-block">Username for web server authentication. Leave empty to disable.</p>
+                            <p class="help-block">Your Tautulli admin username. Leave empty to disable.</p>
                         </div>
                         <div class="form-group">
-                            <label for="http_password">HTTP Password</label>
+                            <label for="http_password">Admin Password</label>
                             <div class="row">
                                 <div class="col-md-4">
                                     <input type="password" class="form-control auth-settings" id="http_password" name="http_password" value="${config['http_password']}" size="30" autocomplete="new-password">
                                 </div>
                             </div>
-                            <p class="help-block">Password for web server authentication. Leave empty to disable.</p>
+                            <p class="help-block">Your Tautulli admin password. Leave empty to disable.</p>
                         </div>
 
                         <input type="checkbox" name="auth_changed" id="auth_changed" value="1" style="display: none;">
 
                         <div class="checkbox">
                             <label>
-                                <input type="checkbox" class="auth-settings" name="http_plex_admin" id="http_plex_admin" value="1" ${config['http_plex_admin']} data-parsley-trigger="change"> Allow Plex Admin
+                                <input type="checkbox" class="auth-settings" name="http_plex_admin" id="http_plex_admin" value="1" ${config['http_plex_admin']} data-parsley-trigger="change"> Allow Plex Admin Login
                             </label>
                             <span id="allowPlexCheck" class="settings-warning"></span>
                             <p class="help-block">Allow the Plex server admin to login as a Tautulli admin using their Plex.tv account.</p>
+                        </div>
+                        <div class="checkbox">
+                            <label>
+                                <input type="checkbox" id="allow_tautulli_login" name="allow_tautulli_login" value="1" ${config['allow_tautulli_login']}> Allow Tautulli Login
+                            </label>
+                            <p class="help-block">Allow the Tautulli admin to login using the username and password. If unchecked, only Sign In with Plex works and Allow Plex Admin Login must be enabled.</p>
                         </div>
                         <div class="checkbox">
                             <label>
@@ -1295,7 +1315,7 @@
                             Add a new notification agent, or configure an existing notification agent by clicking on the item below.
                         </p>
                         <p class="help-block">
-                            Please see the <a href="${anon_url('https://github.com/%s/%s/wiki/Notification-Agents-Guide' % (plexpy.CONFIG.GIT_USER, plexpy.CONFIG.GIT_REPO))}" target="_blank" rel="noreferrer">Notification Agents Guide</a> for instructions on setting up each notification agent.
+                            Please see the <a href="${anon_url('https://docs.tautulli.com/notification-agents-guide')}" target="_blank" rel="noreferrer">Notification Agents Guide</a> for instructions on setting up each notification agent.
                         </p>
                         <br />
                         <div id="plexpy-notifiers-table">
@@ -1357,7 +1377,7 @@
                         <div id="imgur_upload_options" style="overflow: hidden; display: ${'none' if config['notify_upload_posters'] != 1 else 'block'}">
                             <div class="form-group">
                                 <p class="help-block">
-                                    Please see the <a href="${anon_url('https://github.com/%s/%s/wiki/3rd-Party-APIs-Guide' % (plexpy.CONFIG.GIT_USER, plexpy.CONFIG.GIT_REPO))}" target="_blank" rel="noreferrer">3rd Party APIs Guide</a> for instructions on setting up Imgur.<br>
+                                    Please see the <a href="${anon_url('https://docs.tautulli.com/3rd-party-apis-guide')}" target="_blank" rel="noreferrer">3rd Party APIs Guide</a> for instructions on setting up Imgur.<br>
                                     Warning: Imgur uploads are rate-limited and newsletters may exceed the limit. Please use Cloudinary for newsletters instead.
                                 </p>
                             </div>
@@ -1385,7 +1405,7 @@
                         <div id="cloudinary_upload_options" style="overflow: hidden; display: ${'none' if config['notify_upload_posters'] != 3 else 'block'}">
                             <div class="form-group">
                                 <p class="help-block">
-                                    Please see the <a href="${anon_url('https://github.com/%s/%s/wiki/3rd-Party-APIs-Guide' % (plexpy.CONFIG.GIT_USER, plexpy.CONFIG.GIT_REPO))}" target="_blank" rel="noreferrer">3rd Party APIs Guide</a> for instructions on setting up Cloudinary.
+                                    Please see the <a href="${anon_url('https://docs.tautulli.com/3rd-party-apis-guide')}" target="_blank" rel="noreferrer">3rd Party APIs Guide</a> for instructions on setting up Cloudinary.
                                 </p>
                             </div>
                             <div class="form-group">
@@ -1659,10 +1679,6 @@
         </div>
     </div>
 </div>
-<div id="token_error_bar" style="display: none;">
-    <i class="fa fa-exclamation-triangle"></i> Your Plex.tv token is no longer valid.<br>
-    Please <a data-tab-destination="plex_media_server" data-target="sign-in-plex">fetch a new token</a>.
-</div>
 </%def>
 
 <%def name="modalIncludes()">
@@ -1698,7 +1714,7 @@
             </div>
             <div class="modal-body">
                 <div style="text-align: center; margin-top: 20px; margin-bottom: 20px;">
-                    <strong>Please read the <a href="${anon_url('https://github.com/%s/%s/wiki/Frequently-Asked-Questions' % (plexpy.CONFIG.GIT_USER, plexpy.CONFIG.GIT_REPO))}" target="_blank" rel="noreferrer">FAQ</a>
+                    <strong>Please read the <a href="${anon_url('https://docs.tautulli.com/frequently-asked-questions')}" target="_blank" rel="noreferrer">FAQ</a>
                         before asking for help!</strong>
                 </div>
             </div>
@@ -2990,6 +3006,32 @@ $(document).ready(function() {
 
     $('#http_username, #http_password').change(function () {
         allowGuestAccessCheck();
+    });
+
+    function allowTautulliLoginCheck() {
+        if ($('#http_plex_admin').is(':checked')) {
+            $("#allow_tautulli_login").attr("disabled", false);
+        } else {
+            $("#allow_tautulli_login").attr("checked", false).attr("disabled", true);
+        }
+    }
+    allowTautulliLoginCheck();
+
+    $('#http_plex_admin').change(function () {
+        allowTautulliLoginCheck();
+    });
+
+    function unmaskLoginIPCheck() {
+        if ($('#log_blacklist').is(':checked')) {
+            $("#log_login_ip").attr("disabled", false);
+        } else {
+            $("#log_login_ip").attr("checked", false).attr("disabled", true);
+        }
+    }
+    unmaskLoginIPCheck();
+
+    $('#log_blacklist').change(function () {
+        unmaskLoginIPCheck();
     });
 
     // Load PMS downloads

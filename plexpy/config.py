@@ -43,6 +43,7 @@ FILENAME = "config.ini"
 _CONFIG_DEFINITIONS = {
     'ALLOW_GUEST_ACCESS': (int, 'General', 0),
     'ALLOW_MOUNTED_FOLDERS': (int, 'Advanced', 0),
+    'ALLOW_PUBLIC_NO_PASSWORD': (int, 'Advanced', 0),
     'DATE_FORMAT': (str, 'General', 'YYYY-MM-DD'),
     'PMS_CLIENT_ID': (str, 'PMS', ''),
     'PMS_IDENTIFIER': (str, 'PMS', ''),
@@ -125,6 +126,7 @@ _CONFIG_DEFINITIONS = {
     'HTTPS_MIN_TLS_VERSION': (str, 'Advanced', 'TLSv1.2'),
     'HTTP_BASIC_AUTH': (int, 'General', 0),
     'HTTP_ENVIRONMENT': (str, 'General', 'production'),
+    'HTTP_GENERATED_PASSWORD': (str, 'General', ''),
     'HTTP_HASH_PASSWORD': (int, 'General', 1),
     'HTTP_HASHED_PASSWORD': (int, 'General', 1),
     'HTTP_HOST': (str, 'General', '0.0.0.0'),
@@ -134,6 +136,7 @@ _CONFIG_DEFINITIONS = {
     'HTTP_ROOT': (str, 'General', ''),
     'HTTP_USERNAME': (str, 'General', ''),
     'HTTP_PLEX_ADMIN': (int, 'General', 1),
+    'ALLOW_TAUTULLI_LOGIN': (int, 'General', 1),
     'HTTP_BASE_URL': (str, 'General', ''),
     'HTTP_RATE_LIMIT_ATTEMPTS': (int, 'General', 10),
     'HTTP_RATE_LIMIT_ATTEMPTS_INTERVAL': (int, 'General', 300),
@@ -143,10 +146,12 @@ _CONFIG_DEFINITIONS = {
     'IMGUR_CLIENT_ID': (str, 'Monitoring', ''),
     'JOURNAL_MODE': (str, 'Advanced', 'WAL'),
     'LAUNCH_BROWSER': (int, 'General', 1),
+    'LAUNCH_BROWSER_HTTP_BASE_URL': (int, 'General', 0),
     'LAUNCH_STARTUP': (int, 'General', 1),
     'LOG_BLACKLIST': (int, 'General', 1),
     'LOG_BLACKLIST_USERNAMES': (int, 'General', 1),
     'LOG_DIR': (str, 'General', ''),
+    'LOG_LOGIN_IP': (int, 'General', 0),
     'LOGGING_IGNORE_INTERVAL': (int, 'Monitoring', 120),
     'METADATA_CACHE_SECONDS': (int, 'Advanced', 1800),
     'MOVIE_WATCHED_PERCENT': (int, 'Monitoring', 85),
@@ -215,7 +220,7 @@ _DO_NOT_IMPORT_KEYS = [
     'FIRST_RUN_COMPLETE', 'GET_FILE_SIZES_HOLD', 'GIT_PATH', 'PMS_LOGS_FOLDER',
     'BACKUP_DIR', 'CACHE_DIR', 'EXPORT_DIR', 'LOG_DIR', 'NEWSLETTER_DIR', 'NEWSLETTER_CUSTOM_DIR',
     'HTTP_HOST', 'HTTP_PORT', 'HTTP_ROOT',
-    'HTTP_USERNAME', 'HTTP_PASSWORD', 'HTTP_HASH_PASSWORD', 'HTTP_HASHED_PASSWORD',
+    'HTTP_USERNAME', 'HTTP_PASSWORD', 'HTTP_HASH_PASSWORD', 'HTTP_HASHED_PASSWORD', 'HTTP_GENERATED_PASSWORD',
     'ENABLE_HTTPS', 'HTTPS_CREATE_CERT', 'HTTPS_CERT', 'HTTPS_CERT_CHAIN', 'HTTPS_KEY',
     'PMS_TOKEN', 'JWT_SECRET'
 ]
@@ -316,11 +321,14 @@ CHECKED_SETTINGS = [
     'HISTORY_TABLE_ACTIVITY',
     'HTTPS_CREATE_CERT',
     'HTTP_PLEX_ADMIN',
+    'ALLOW_TAUTULLI_LOGIN',
     'HTTP_PROXY',
     'LAUNCH_BROWSER',
+    'LAUNCH_BROWSER_HTTP_BASE_URL',
     'LAUNCH_STARTUP',
     'LOG_BLACKLIST',
     'LOG_BLACKLIST_USERNAMES',
+    'LOG_LOGIN_IP',
     'MONITOR_PMS_UPDATES',
     'MUSICBRAINZ_LOOKUP',
     'NEWSLETTER_INLINE_STYLES',
@@ -371,8 +379,8 @@ def import_tautulli_config(config=None, backup=False):
     try:
         return _import_tautulli_config(config, backup)
     finally:
-        set_import_thread(None)
         set_is_importing(False)
+        set_import_thread(None)
 
 
 def _import_tautulli_config(config, backup):
@@ -461,11 +469,20 @@ class Config(object):
         # cannot change mid-process, so resolve once per key
         self._settings_cache = {}
         self._config_file = config_file
+        self.no_password_upgrade = False
         try:
             self._config = ConfigObj(self._config_file, encoding='utf-8')
         except ParseError as e:
             logger.error("Tautulli Config :: Error reading configuration file: %s", e)
             raise
+
+        # write() writes each section whole and keeps the section order of the file.
+        # Every version since 2015 writes these four sections. A file without one was cut short.
+        self.damaged_copy = None
+        if not is_import and os.path.isfile(config_file) and \
+                not all(section in self._config for section in ('General', 'Advanced', 'PMS', 'Monitoring')):
+            self.damaged_copy = '%s.damaged-%s' % (config_file, helpers.now())
+            shutil.copy2(config_file, self.damaged_copy)
 
         for key in _CONFIG_DEFINITIONS:
             self.check_setting(key)
@@ -632,7 +649,8 @@ class Config(object):
         else:
             key, definition_type, section, ini_key, default = self._define(name)
             self._settings_cache.pop(key, None)
-            del self._config[section][ini_key]
+            if section in self._config:
+                self._config[section].pop(ini_key, None)
 
     def process_kwargs(self, kwargs):
         """
@@ -777,3 +795,10 @@ class Config(object):
                 self.ANON_REDIRECT_DYNAMIC = 1
 
             self.CONFIG_VERSION = 22
+
+        if self.CONFIG_VERSION == 22:
+            # generate_first_run_password() sets a password once for a finished install with none
+            self.no_password_upgrade = (self.FIRST_RUN_COMPLETE and not self.HTTP_PASSWORD
+                                        and not self.ALLOW_PUBLIC_NO_PASSWORD)
+
+            self.CONFIG_VERSION = 23

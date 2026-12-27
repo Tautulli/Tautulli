@@ -1871,10 +1871,16 @@ class Export(object):
             if attr in child_media_types:
                 continue
 
+            # Level 9 leaves out an attribute whose top level key is in no level list.
+            # It gets the level above 9 and only exports as a custom field.
+            root_attr = attr.split('.')[0]
+            max_metadata_level = max(self.METADATA_LEVELS) + (0 if root_attr in metadata_levels else 1)
+            max_media_info_level = max(self.MEDIA_INFO_LEVELS) + (0 if root_attr in media_info_levels else 1)
+
             metadata_level = metadata_levels.get(
-                attr, max(self.METADATA_LEVELS) if not self.is_media_info_attr(attr) else None)
+                attr, max_metadata_level if not self.is_media_info_attr(attr) else None)
             media_info_level = media_info_levels.get(
-                attr, max(self.MEDIA_INFO_LEVELS) if self.is_media_info_attr(attr) else None)
+                attr, max_media_info_level if self.is_media_info_attr(attr) else None)
 
             if metadata_level is not None:
                 metadata_levels_map[prefix + attr] = metadata_level
@@ -2613,8 +2619,7 @@ def delete_all_exports():
     if not os.path.exists(export_dir):
         os.makedirs(export_dir)
 
-    database.delete_exports()
-    return True
+    return database.delete_exports()
 
 
 def cancel_exports():
@@ -2755,6 +2760,8 @@ def get_custom_fields(media_type, sub_media_type=None):
 
     collection_sub_media_types = {'movie', 'show', 'artist', 'album', 'photoalbum'}
     playlist_sub_media_types = {'video', 'audio', 'photo'}
+    if media_type not in ('collection', 'playlist'):
+        sub_media_type = None
     sub_media_type = {s.strip().lower() for s in (sub_media_type or '').split(',')}
 
     export = Export()
@@ -2769,9 +2776,9 @@ def get_custom_fields(media_type, sub_media_type=None):
     sub_media_types = list(sub_media_type.difference(playlist_sub_media_types))
     if media_type == 'playlist' and 'video' in sub_media_type:
         sub_media_types += ['movie', 'episode']
-    elif media_type == 'playlist' and 'audio' in sub_media_type:
+    if media_type == 'playlist' and 'audio' in sub_media_type:
         sub_media_types += ['track']
-    elif media_type == 'playlist' and 'photo' in sub_media_type:
+    if media_type == 'playlist' and 'photo' in sub_media_type:
         sub_media_types += ['photo']
 
     metadata_levels_map, media_info_levels_map = export.return_attrs_level_map(media_type)

@@ -7,12 +7,15 @@ then reads the bytes. A file written in place could grow in between.
 import errno
 import os
 import threading
+from pathlib import Path
 
 import pytest
 
 from plexpy import pmsconnect
 from plexpy import webserve
+from plexpy.api2 import API2
 
+TEMPLATES = Path(__file__).resolve().parent.parent / "data/interfaces/default"
 OLD = b"old image"
 NEW = b"new image, longer than the old one"
 
@@ -103,6 +106,43 @@ def test_a_failed_swap_still_returns_the_image(cache, monkeypatch, error):
     assert fetch() == NEW
     assert path.read_bytes() == OLD
     assert list(cache.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("img_format, content_type", [("jpg", "image/jpeg"), ("png", "image/png")])
+def test_cached_image_is_served_with_its_content_type(cache, monkeypatch, img_format, content_type):
+    served = []
+    monkeypatch.setattr(webserve, "serve_file", lambda **kwargs: served.append(kwargs))
+
+    webserve.WebInterface().real_pms_image_proxy(img="/library/metadata/1/thumb/2", img_format=img_format)
+
+    (kwargs,) = served
+    assert kwargs["path"].endswith("." + img_format)
+    assert kwargs["content_type"] == content_type
+
+
+@pytest.mark.parametrize("refresh, image", [("false", OLD), ("0", OLD), ("1", NEW), ("True", NEW)])
+def test_refresh_false_serves_the_cached_image(cache, app_config, monkeypatch, refresh, image):
+    monkeypatch.setattr(webserve, "serve_file", lambda path, content_type: Path(path).read_bytes())
+    app_config.API_ENABLED = 1
+    app_config.API_KEY = "a" * 32
+
+    cached_file(cache)
+    assert API2()._api_run(apikey=app_config.API_KEY, cmd="pms_image_proxy",
+                           img="/library/metadata/1/thumb/2", refresh=refresh) == image
+    cached_file(cache)
+    assert webserve.WebInterface().pms_image_proxy(img="/library/metadata/1/thumb/2", refresh=refresh) == image
+
+
+@pytest.mark.parametrize("template, call", [
+    # The fallback gives Live TV items their art
+    ("info.html", "page('pms_image_proxy', data['art'], data['rating_key'], 1920, 1080, "
+                  "img_format='jpg', fallback=fallback)"),
+    ("library.html", "page('pms_image_proxy', data['library_art'], None, 1920, 1080, img_format='jpg')"),
+])
+def test_page_requests_the_background_art_as_jpg(template, call):
+    lines = (TEMPLATES / template).read_text(encoding="utf-8").splitlines()
+    (art,) = [line for line in lines if 'class="art-face"' in line]
+    assert call in art
 
 
 @pytest.fixture

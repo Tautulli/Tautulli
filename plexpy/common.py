@@ -354,6 +354,13 @@ DATE_TIME_FORMATS = [
      },
 ]
 
+RATING_PROVIDER_KEYS = (
+    'imdb_rating',
+    'rotten_tomatoes_critic_rating',
+    'rotten_tomatoes_audience_rating',
+    'themoviedb_rating',
+)
+
 NOTIFICATION_PARAMETERS = [
     {
         'category': 'Global',
@@ -564,6 +571,25 @@ NOTIFICATION_PARAMETERS = [
              {'name': 'Rating', 'type': 'float', 'value': 'rating', 'description': 'The rating (out of 10) for the item.'},
              {'name': 'Critic Rating', 'type': 'int', 'value': 'critic_rating', 'description': 'The critic rating (%) for the item.', 'help_text': 'Ratings source must be Rotten Tomatoes for the Plex Movie agent'},
              {'name': 'Audience Rating', 'type': 'float', 'value': 'audience_rating', 'description': 'The audience rating for the item.', 'help_text': 'Rating out of 10 for IMDB, percentage (%) for Rotten Tomatoes and TMDB.'},
+             {'name': 'IMDB Rating', 'type': 'float', 'value': 'imdb_rating',
+              'description': 'The IMDB audience rating (out of 10) '
+                             'for the item.',
+              'help_text': 'Only when available from Plex, blank otherwise.'},
+             {'name': 'Rotten Tomatoes Critic Rating', 'type': 'int',
+              'value': 'rotten_tomatoes_critic_rating',
+              'description': 'The Rotten Tomatoes critic rating '
+                             'as a percentage (%) for the item.',
+              'help_text': 'Only when available from Plex, blank otherwise.'},
+             {'name': 'Rotten Tomatoes Audience Rating', 'type': 'int',
+              'value': 'rotten_tomatoes_audience_rating',
+              'description': 'The Rotten Tomatoes audience rating '
+                             'as a percentage (%) for the item.',
+              'help_text': 'Only when available from Plex, blank otherwise.'},
+             {'name': 'TMDB Rating', 'type': 'int',
+              'value': 'themoviedb_rating',
+              'description': 'The TMDB audience rating '
+                             'as a percentage (%) for the item.',
+              'help_text': 'Only when available from Plex, blank otherwise.'},
              {'name': 'User Rating', 'type': 'float', 'value': 'user_rating', 'description': 'The user (star) rating (out of 10) for the item.'},
              {'name': 'Duration', 'type': 'int', 'value': 'duration', 'description': 'The duration (in minutes) for the item.'},
              {'name': 'Duration (sec)', 'type': 'int', 'value': 'duration_sec', 'description': 'The duration (in seconds) for the item.'},

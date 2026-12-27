@@ -121,11 +121,18 @@ def plex_user_login(token=None, headers=None):
         return None
 
 
+def tautulli_login_disabled():
+    """Return True when Allow Tautulli Login is off, Allow Plex Admin is on and the setup wizard is done."""
+    return bool(not plexpy.CONFIG.ALLOW_TAUTULLI_LOGIN
+                and plexpy.CONFIG.HTTP_PLEX_ADMIN
+                and plexpy.CONFIG.FIRST_RUN_COMPLETE)
+
+
 def check_credentials(username=None, password=None, token=None, admin_login='0', headers=None):
     """Verifies credentials for username and password.
     Returns True and the user group on success or False and no user group"""
 
-    if username and password:
+    if username and password and not tautulli_login_disabled():
         if plexpy.CONFIG.HTTP_PASSWORD:
             user_details = {'user_id': None, 'username': username}
             if username == plexpy.CONFIG.HTTP_USERNAME and check_hash(password, plexpy.CONFIG.HTTP_PASSWORD):
@@ -278,7 +285,11 @@ def check_csrf_token():
     if cherrypy.request.path_info.startswith('/api'):
         return
 
-    if (apikey := cherrypy.request.headers.get('X-Api-Key')) and compare_digest(apikey, plexpy.CONFIG.API_KEY):
+    if (
+        cherrypy.request.path_info.startswith('/auth/signin')
+        and (apikey := cherrypy.request.headers.get('X-Api-Key'))
+        and compare_digest(apikey, plexpy.CONFIG.API_KEY)
+    ):
         return
 
     if cherrypy.request.method not in ('POST', 'PUT', 'DELETE'):
@@ -385,7 +396,8 @@ class AuthController(object):
         rate_limit = check_rate_limit(ip_address)
 
         if rate_limit:
-            logger.debug("Tautulli WebAuth :: Too many incorrect login attempts from '%s'." % ip_address)
+            logger.debug("Tautulli WebAuth :: Too many incorrect login attempts from '%s'." % ip_address,
+                         extra={'keep_ip': bool(plexpy.CONFIG.LOG_LOGIN_IP)})
             error_message = {'status': 'error', 'message': 'Too many login attempts.'}
             cherrypy.response.status = 429
             cherrypy.response.headers['Retry-After'] = rate_limit
@@ -434,21 +446,19 @@ class AuthController(object):
             cherrypy.response.status = 200
             return {'status': 'success', 'token': jwt_token, 'uuid': hash_pms_uuid()}
 
-        elif admin_login == '1' and username:
-            self.on_login(username=username)
-            logger.warn("Tautulli WebAuth :: Invalid admin login attempt from %r at IP '%s'." % (username, ip_address))
-            cherrypy.response.status = 401
-            return error_message
-
-        elif username:
-            self.on_login(username=username)
-            logger.warn("Tautulli WebAuth :: Invalid user login attempt from %r at IP '%s'." % (username, ip_address))
-            cherrypy.response.status = 401
-            return error_message
-
         elif token:
             self.on_login(username='Plex OAuth', oauth=True)
-            logger.warn("Tautulli WebAuth :: Invalid Plex OAuth login attempt from IP '%s'." % ip_address)
+            logger.warn("Tautulli WebAuth :: Invalid Plex OAuth login attempt from IP '%s'." % ip_address,
+                        extra={'keep_ip': bool(plexpy.CONFIG.LOG_LOGIN_IP)})
+            cherrypy.response.status = 401
+            return error_message
+
+        else:
+            username = username or ''
+            self.on_login(username=username)
+            login_type = 'admin' if admin_login == '1' else 'user'
+            logger.warn("Tautulli WebAuth :: Invalid %s login attempt from %r at IP '%s'." % (login_type, username, ip_address),
+                        extra={'keep_ip': bool(plexpy.CONFIG.LOG_LOGIN_IP)})
             cherrypy.response.status = 401
             return error_message
 

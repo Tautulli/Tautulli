@@ -555,14 +555,15 @@ def cast_to_int(s):
         return 0
 
 
-def cast_to_float(s):
+def cast_to_float(s, default=0):
+    """Return a float, or the supplied default for missing or invalid input."""
     # 0 and False still go through float(), which returns 0.0
     if s is None or s == '':
-        return 0
+        return default
     try:
         return float(s)
     except (ValueError, TypeError):
-        return 0
+        return default
 
 
 def helper_divmod(a, b):
@@ -1017,6 +1018,11 @@ def build_datatables_json(kwargs, dt_columns, default_sort_col=None):
             order_dir = "desc"
 
         order.append({"column": order_column, "dir": order_dir})
+
+    if not order:
+        order_dir = order_dirs[0].lower()
+        order.append({"column": column_names.index(default_sort_col),
+                      "dir": order_dir if order_dir in ("asc", "desc") else "desc"})
 
     # Build json data
     json_data = {"draw": 1,

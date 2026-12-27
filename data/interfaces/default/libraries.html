@@ -169,8 +169,8 @@
                                 cache: false,
                                 async: true,
                                 success: function (data) {
-                                    var msg = "Library history purged";
-                                    showMsg(msg, false, true, 2000);
+                                    var msg = data.result === 'success' ? "Library history purged" : data.message;
+                                    showMsg(msg, false, true, 2000, data.result !== 'success');
                                     libraries_list_table.draw();
                                 }
                             });

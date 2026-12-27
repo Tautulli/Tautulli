@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 import sqlite3
 
 import pytest
@@ -130,6 +131,13 @@ def test_cast_to_int(value, expected):
 ])
 def test_cast_to_float(value, expected):
     assert cast_to_float(value) == expected
+
+
+@pytest.mark.parametrize("value, expected", [
+    (None, None), ("", None), ("bad", None), ("0", 0.0),
+])
+def test_cast_to_float_with_default(value, expected):
+    assert cast_to_float(value, default=None) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -429,4 +437,11 @@ def test_get_ip_returns_empty_when_resolution_fails(monkeypatch):
 
     monkeypatch.setattr(helpers.socket, "getaddrinfo", failed_lookup)
     assert helpers.get_ip("missing.example.test") == ""
+
+
+def test_build_datatables_json_sorts_a_known_column_alone():
+    columns = [("timestamp", True, False), ("ip_address", True, True)]
+    draw = helpers.build_datatables_json({"order_column": "ip_address"}, columns, "timestamp")
+
+    assert json.loads(draw)["order"] == [{"column": 1, "dir": "desc"}]
 

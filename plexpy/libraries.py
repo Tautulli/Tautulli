@@ -505,7 +505,7 @@ class Libraries(object):
 
         # Get the library details
         library_details = self.get_details(section_id=section_id)
-        if library_details['section_id'] == None:
+        if section_id and not library_details['section_id']:
             logger.warn("Tautulli Libraries :: Library section_id %r not found." % section_id)
             return default_return
 
@@ -684,7 +684,7 @@ class Libraries(object):
 
         # Get the library details
         library_details = self.get_details(section_id=section_id)
-        if library_details['section_id'] == None:
+        if section_id and not library_details['section_id']:
             logger.warn("Tautulli Libraries :: Library section_id %r not found." % section_id)
             return False
         if library_details['section_type'] == 'photo':
@@ -1190,7 +1190,7 @@ class Libraries(object):
             for library in result:
                 success.append(self.delete(server_id=library['server_id'], section_id=library['section_id'],
                                            purge_only=purge_only))
-            return all(success)
+            return bool(success) and all(success)
 
         elif str(section_id).isdigit():
             server_id = server_id or plexpy.CONFIG.PMS_IDENTIFIER
@@ -1200,7 +1200,7 @@ class Libraries(object):
                 logger.warn("Tautulli Libraries :: Library history not deleted for library section_id %s "
                             "because library server_id %s does not match Plex server identifier %s."
                             % (section_id, server_id, plexpy.CONFIG.PMS_IDENTIFIER))
-                delete_success = True
+                delete_success = not purge_only
 
             if purge_only:
                 return delete_success

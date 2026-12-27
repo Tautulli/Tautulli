@@ -1,9 +1,9 @@
-cryptography==50.0.2
-importlib-metadata==9.0.1
+cryptography==51.0.1
+importlib-metadata==10.2.0
 importlib-resources==7.1.0
 pyinstaller==6.19.0
 
-pyobjc-core==12.2.2; platform_system == "Darwin"
-pyobjc-framework-Cocoa==12.2.2; platform_system == "Darwin"
+pyobjc-core==13.1; platform_system == "Darwin"
+pyobjc-framework-Cocoa==13.1; platform_system == "Darwin"
 
 pywin32==312; platform_system == "Windows"

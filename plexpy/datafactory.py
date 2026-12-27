@@ -655,9 +655,9 @@ class DataFactory(object):
             before_timestamp = helpers.YMD_to_timestamp(before)
             where_timeframe_args.append(before_timestamp)
             if not after:
-                after = helpers.YMD_to_timestamp(before) - time_range * 24 * 60 * 60
+                range_start = helpers.YMD_to_timestamp(before) - time_range * 24 * 60 * 60
                 where_timeframe += "AND session_history.stopped >= ? "
-                where_timeframe_args.append(after)
+                where_timeframe_args.append(range_start)
         if after:
             where_timeframe += "AND session_history.started >= ? "
             after_timestamp = helpers.YMD_to_timestamp(after)
@@ -666,7 +666,7 @@ class DataFactory(object):
                 before = helpers.YMD_to_timestamp(after) + time_range * 24 * 60 * 60
                 where_timeframe += "AND session_history.stopped <= ? "
                 where_timeframe_args.append(before)
-        if not (before and after):
+        if not (before or after):
             timestamp = helpers.timestamp() - time_range * 24 * 60 * 60
             where_timeframe += "AND session_history.stopped >= ? "
             where_timeframe_args.append(timestamp)
@@ -1141,8 +1141,8 @@ class DataFactory(object):
 
                 try:
                     query = "SELECT sh.platform, sh.started, " \
-                            "MAX(sh.started) AS last_watch, COUNT(sh.id) AS total_plays, SUM(sh.d) AS total_duration " \
-                            "FROM (SELECT id, platform, started, SUM(CASE WHEN stopped > 0 THEN (stopped - started) - " \
+                            "MAX(sh.started) AS last_watch, COUNT(DISTINCT sh.play) AS total_plays, SUM(sh.d) AS total_duration " \
+                            "FROM (SELECT id, %s AS play, platform, started, SUM(CASE WHEN stopped > 0 THEN (stopped - started) - " \
                             "       (CASE WHEN paused_counter IS NULL THEN 0 ELSE paused_counter END) ELSE 0 END) " \
                             "       AS d " \
                             "   FROM session_history " \
@@ -1150,7 +1150,9 @@ class DataFactory(object):
                             "   GROUP BY %s) AS sh " \
                             "GROUP BY sh.platform " \
                             "ORDER BY %s DESC, sh.started DESC " \
-                            "LIMIT %s OFFSET %s " % (where_timeframe[4:], where_id, group_by, sort_type, stats_count, stats_start)
+                            "LIMIT %s OFFSET %s " % (group_by, where_timeframe[4:], where_id,
+                                                     group_by if sort_type == 'total_plays' else 'session_history.id',
+                                                     sort_type, stats_count, stats_start)
                     result = monitor_db.select(query, args=where_timeframe_args + where_id_args)
                 except Exception as e:
                     logger.exception("Tautulli DataFactory :: Unable to execute database query for get_home_stats: top_platforms: %s." % e)
@@ -1340,10 +1342,8 @@ class DataFactory(object):
                             "FROM session_history AS sh " \
                             "JOIN session_history_media_info AS shmi ON sh.id = shmi.id " \
                             "WHERE %s %s " % (where_timeframe[4:].replace('session_history.', 'sh.'),
-                                              '' if include_archived else
-                                              users.archived_user_cond(column='sh.user_id') +
-                                              libraries.archived_library_cond(column='sh.section_id'))
-                    result = monitor_db.select(query, args=where_timeframe_args)
+                                              where_id.replace('session_history.', 'sh.'))
+                    result = monitor_db.select(query, args=where_timeframe_args + where_id_args)
 
                     categories = {'Concurrent Streams': None,
                                   'Concurrent Transcodes': 'transcode',
@@ -1810,7 +1810,7 @@ class DataFactory(object):
                              'title': item['title'],
                              'grandparent_title': item['grandparent_title'],
                              'original_title': item['original_title'],
-                             'current_session': 1 if session_key else 0,
+                             'current_session': 1 if session_key and not row_id else 0,
                              'pre_tautulli': pre_tautulli
                              }
 
@@ -2141,7 +2141,7 @@ class DataFactory(object):
                     "GROUP BY rating_key" % where
             results = monitor_db.select(query, args=args)
 
-            if delete_all:
+            if delete_all and not rating_key:
                 helpers.delete_from_cloudinary(delete_all=delete_all)
             else:
                 for cloudinary_info in results:
@@ -2244,7 +2244,7 @@ class DataFactory(object):
             result_themoviedb = monitor_db.action("DELETE FROM themoviedb_lookup WHERE rating_key = ?", [rating_key])
             result_tvmaze = monitor_db.action("DELETE FROM tvmaze_lookup WHERE rating_key = ?", [rating_key])
             result_musicbrainz = monitor_db.action("DELETE FROM musicbrainz_lookup WHERE rating_key = ?", [rating_key])
-            return bool(result_themoviedb or result_tvmaze or result_musicbrainz)
+            return bool(result_themoviedb.rowcount or result_tvmaze.rowcount or result_musicbrainz.rowcount)
         elif service and delete_all:
             if service.lower() in ('themoviedb', 'tvmaze', 'musicbrainz'):
                 logger.info("Tautulli DataFactory :: Deleting all lookup info for '%s' from the database."
@@ -2570,7 +2570,7 @@ class DataFactory(object):
 
             monitor_db.action(query=query, args=args)
 
-    def get_notification_log(self, kwargs=None):
+    def get_notification_log(self, kwargs=None, custom_where=None):
         data_tables = datatables.DataTables()
 
         columns = ["notify_log.id",
@@ -2590,7 +2590,7 @@ class DataFactory(object):
         try:
             query = data_tables.ssp_query(table_name='notify_log',
                                           columns=columns,
-                                          custom_where=[],
+                                          custom_where=custom_where,
                                           group_by=[],
                                           join_types=[],
                                           join_tables=[],
@@ -2646,7 +2646,7 @@ class DataFactory(object):
             logger.exception("Tautulli DataFactory :: Unable to execute database query for delete_notification_log: %s." % e)
             return False
 
-    def get_newsletter_log(self, kwargs=None):
+    def get_newsletter_log(self, kwargs=None, custom_where=None):
         data_tables = datatables.DataTables()
 
         columns = ["newsletter_log.id",
@@ -2665,7 +2665,7 @@ class DataFactory(object):
         try:
             query = data_tables.ssp_query(table_name='newsletter_log',
                                           columns=columns,
-                                          custom_where=[],
+                                          custom_where=custom_where,
                                           group_by=[],
                                           join_types=[],
                                           join_tables=[],

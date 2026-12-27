@@ -17,6 +17,7 @@ import ctypes
 from datetime import datetime, timezone, timedelta
 import os
 import queue
+import secrets
 import sqlite3
 import sys
 import subprocess
@@ -33,6 +34,7 @@ except ImportError:
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from ga4mp import GtagMP
+from hashing_passwords import make_hash
 
 from plexpy import activity_handler
 from plexpy import activity_pinger
@@ -104,6 +106,8 @@ COMMITS_BEHIND = None
 PREV_RELEASE = None
 LATEST_RELEASE = None
 UPDATE_AVAILABLE = False
+# The token value that plex.tv rejected, kept in memory only.
+PLEXTV_BAD_TOKEN = None
 
 UMASK = None
 
@@ -247,17 +251,18 @@ def initialize(config_file):
         CONFIG.NEWSLETTER_DIR, _ = check_folder_writable(
             CONFIG.NEWSLETTER_DIR, os.path.join(DATA_DIR, 'newsletters'), 'newsletters')
 
+        if CONFIG.damaged_copy:
+            logger.error("Tautulli Config :: The config file %s is damaged. Tautulli copied it to %s "
+                         "and uses defaults for the missing settings. To restore, stop Tautulli. "
+                         "Then replace %s with the config.ini from the newest zip in %s that is older than this start. "
+                         "Tautulli deletes scheduled backups older than %s days, so restore soon.",
+                         config_file, CONFIG.damaged_copy, config_file, CONFIG.BACKUP_DIR, CONFIG.BACKUP_DAYS)
+
         # Initialize the database
         try:
             dbcheck()
         except Exception as e:
             logger.exception("Can't connect to the database: %s" % e)
-
-        # Perform upgrades
-        try:
-            upgrade()
-        except Exception as e:
-            logger.exception("Could not perform upgrades: %s" % e)
 
         # Add notifier configs to logger blacklist
         newsletters.blacklist_logger()
@@ -282,6 +287,8 @@ def initialize(config_file):
             CONFIG.JWT_SECRET = generate_uuid()
             CONFIG.JWT_UPDATE_SECRET = False
             CONFIG.write()
+
+        generate_first_run_password()
 
         # Get the previous version from the file
         version_lock_file = os.path.join(DATA_DIR, "version.lock")
@@ -406,6 +413,14 @@ def daemonize():
 
 def launch_browser(host, port, root):
     if not no_browser:
+        if CONFIG.LAUNCH_BROWSER_HTTP_BASE_URL and CONFIG.HTTP_BASE_URL:
+            try:
+                webbrowser.open(CONFIG.HTTP_BASE_URL.rstrip('/') + root)
+                return
+            except Exception as e:
+                logger.error("Could not launch browser: %s" % e)
+                return
+
         if host in ('0.0.0.0', '::', ''):
             host = 'localhost'
 
@@ -498,6 +513,10 @@ def initialize_scheduler():
                 SCHED.start()
             except Exception as e:
                 logger.exception("Failed to start the scheduler: %s", e)
+
+
+def plextv_token_is_bad():
+    return bool(PLEXTV_BAD_TOKEN) and PLEXTV_BAD_TOKEN == CONFIG.PMS_TOKEN
 
 
 def schedule_job(func, name, hours=0, minutes=0, seconds=0, args=None):
@@ -813,7 +832,7 @@ def dbcheck():
         "CREATE TABLE IF NOT EXISTS mobile_devices (id INTEGER PRIMARY KEY AUTOINCREMENT, "
         "device_id TEXT NOT NULL UNIQUE, device_token TEXT, device_name TEXT, "
         "platform TEXT, version TEXT, friendly_name TEXT, "
-        "onesignal_id TEXT, push_token TEXT, last_seen INTEGER, official INTEGER DEFAULT 0)"
+        "push_token TEXT, last_seen INTEGER, official INTEGER DEFAULT 0)"
     )
 
     # tvmaze_lookup table :: This table keeps record of the TVmaze lookups
@@ -2420,19 +2439,6 @@ def dbcheck():
         c_db.execute(
             "ALTER TABLE mobile_devices ADD COLUMN official INTEGER DEFAULT 0"
         )
-        # Update official mobile device flag
-        for device_id, in c_db.execute("SELECT device_id FROM mobile_devices").fetchall():
-            c_db.execute("UPDATE mobile_devices SET official = ? WHERE device_id = ?",
-                         [mobile_app.validate_onesignal_id(device_id), device_id])
-
-    # Upgrade mobile_devices table from earlier versions
-    try:
-        c_db.execute("SELECT onesignal_id FROM mobile_devices")
-    except sqlite3.OperationalError:
-        logger.info("Altering database. Updating database table mobile_devices.")
-        c_db.execute(
-            "ALTER TABLE mobile_devices ADD COLUMN onesignal_id TEXT"
-        )
 
     # Upgrade mobile_devices table from earlier versions
     try:
@@ -2459,6 +2465,36 @@ def dbcheck():
         c_db.execute(
             "ALTER TABLE mobile_devices ADD COLUMN push_token TEXT"
         )
+
+    # Upgrade mobile_devices table from earlier versions (remove onesignal_id)
+    try:
+        result = c_db.execute("SELECT SQL FROM sqlite_master WHERE type='table' AND name='mobile_devices'").fetchone()
+        if "onesignal_id" in result[0]:
+            logger.info("Altering database. Removing onesignal_id from mobile_devices table.")
+            c_db.execute(
+                "DROP TABLE IF EXISTS mobile_devices_temp"
+            )
+            c_db.execute(
+                "CREATE TABLE mobile_devices_temp (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "device_id TEXT NOT NULL UNIQUE, device_token TEXT, device_name TEXT, "
+                "platform TEXT, version TEXT, friendly_name TEXT, "
+                "push_token TEXT, last_seen INTEGER, official INTEGER DEFAULT 0)"
+            )
+            c_db.execute(
+                "INSERT INTO mobile_devices_temp (id, device_id, device_token, device_name, platform, version, "
+                "friendly_name, push_token, last_seen, official) "
+                "SELECT id, device_id, device_token, device_name, platform, version, "
+                "friendly_name, push_token, last_seen, official "
+                "FROM mobile_devices"
+            )
+            c_db.execute(
+                "DROP TABLE mobile_devices"
+            )
+            c_db.execute(
+                "ALTER TABLE mobile_devices_temp RENAME TO mobile_devices"
+            )
+    except sqlite3.OperationalError:
+        logger.warn("Unable to remove onesignal_id from mobile_devices.")
 
     # Upgrade notifiers table from earlier versions
     try:
@@ -3003,14 +3039,6 @@ def dbcheck():
         pass
 
 
-def upgrade():
-    logger.info("Checking if the configurastion upgrades are required...")
-
-    logger.info("Configuration upgrade complete.")
-
-    return
-
-
 def shutdown(restart=False, update=False, checkout=False, reset=False):
     webstart.stop()
 
@@ -3096,6 +3124,28 @@ def shutdown(restart=False, update=False, checkout=False, reset=False):
         MAC_SYS_TRAY_ICON.shutdown()
 
     os._exit(0)
+
+
+def generate_first_run_password():
+    """ Set a random password on a first run or a no-password upgrade, and log it once. """
+    if CONFIG.HTTP_PASSWORD or (CONFIG.FIRST_RUN_COMPLETE and not CONFIG.no_password_upgrade):
+        return
+
+    password = secrets.token_urlsafe(12)
+    if not CONFIG.HTTP_USERNAME:
+        CONFIG.HTTP_USERNAME = 'tautulli'
+    CONFIG.HTTP_PASSWORD = make_hash(password)
+    # The login page shows a notice while this password is in use
+    CONFIG.HTTP_GENERATED_PASSWORD = CONFIG.HTTP_PASSWORD
+    CONFIG.HTTP_HASH_PASSWORD = 1
+    CONFIG.HTTP_HASHED_PASSWORD = 1
+    CONFIG.JWT_SECRET = generate_uuid()
+    CONFIG.write()
+    title = "Tautulli login" if CONFIG.FIRST_RUN_COMPLETE else "Setup wizard login"
+    lines = [title, "Username: %s    Password: %s" % (CONFIG.HTTP_USERNAME, password)]
+    width = max(len(x) for x in lines) + 4
+    for line in ["*" * width] + ["* " + x.ljust(width - 4) + " *" for x in lines] + ["*" * width]:
+        logger.info(line)
 
 
 def generate_uuid():

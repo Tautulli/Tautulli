@@ -118,6 +118,7 @@ def test_config_import_skips_docker_keys_on_flatpak(flatpak, app_config, tmp_pat
                         'pms_name = Imported\n')
     monkeypatch.setattr(plexpy.config, 'set_is_importing', lambda value: None)
     monkeypatch.setattr(plexpy.config, 'set_import_thread', lambda value: None)
+    monkeypatch.setattr(plexpy, 'SIGNAL', None)
 
     plexpy.config.import_tautulli_config(str(imported))
 

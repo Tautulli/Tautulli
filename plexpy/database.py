@@ -52,6 +52,7 @@ def _use_lock_free_reads():
     return _reads_lock_free
 
 IS_IMPORTING = False
+_import_lock = threading.Lock()
 
 # Bumped whenever session_history contents change, so expensive history
 # aggregates can be cached until the next write. A lost concurrent bump
@@ -107,6 +108,14 @@ def set_is_importing(value):
     IS_IMPORTING = value
 
 
+def claim_import():
+    with _import_lock:
+        if IS_IMPORTING:
+            return False
+        set_is_importing(True)
+        return True
+
+
 def validate_database(database=None):
     try:
         connection = sqlite3.connect(database, timeout=20)
@@ -130,31 +139,31 @@ def validate_database(database=None):
     return 'success'
 
 
-def import_tautulli_db(database=None, method=None, backup=False):
-    if IS_IMPORTING:
+def import_tautulli_db(database=None, method=None, backup=False, claimed=False):
+    # claimed means the caller already set the import flag with claim_import()
+    if not claimed and not claim_import():
         logger.warn("Tautulli Database :: Another Tautulli database is currently being imported. "
                     "Please wait until it is complete before importing another database.")
         return False
 
-    db_validate = validate_database(database=database)
-    if not db_validate == 'success':
-        logger.error("Tautulli Database :: Failed to import Tautulli database: %s", db_validate)
-        return False
-
-    if method not in ('merge', 'overwrite'):
-        logger.error("Tautulli Database :: Failed to import Tautulli database: invalid import method '%s'", method)
-        return False
-
-    if backup:
-        # Make a backup of the current database first
-        logger.info("Tautulli Database :: Creating a database backup before importing.")
-        if not make_backup():
-            logger.error("Tautulli Database :: Failed to import Tautulli database: failed to create database backup")
+    try:
+        db_validate = validate_database(database=database)
+        if not db_validate == 'success':
+            logger.error("Tautulli Database :: Failed to import Tautulli database: %s", db_validate)
             return False
 
-    logger.info("Tautulli Database :: Importing Tautulli database '%s' with import method '%s'...", database, method)
-    set_is_importing(True)
-    try:
+        if method not in ('merge', 'overwrite'):
+            logger.error("Tautulli Database :: Failed to import Tautulli database: invalid import method '%s'", method)
+            return False
+
+        if backup:
+            # Make a backup of the current database first
+            logger.info("Tautulli Database :: Creating a database backup before importing.")
+            if not make_backup():
+                logger.error("Tautulli Database :: Failed to import Tautulli database: failed to create database backup")
+                return False
+
+        logger.info("Tautulli Database :: Importing Tautulli database '%s' with import method '%s'...", database, method)
         _import_tautulli_db_rows(database, method)
     finally:
         set_is_importing(False)
@@ -183,6 +192,7 @@ def _import_tautulli_db_rows(database, method):
     if method == 'merge':
         logger.info("Tautulli Database :: Creating temporary database tables to re-index grouped session history.")
         for table_name in session_history_tables:
+            db.action("DROP TABLE IF EXISTS {table}_copy".format(table=table_name))
             db.action("CREATE TABLE {table}_copy AS SELECT * FROM import_db.{table}".format(table=table_name))
             db.action("UPDATE {table}_copy SET id = id + ?".format(table=table_name),
                       [session_history_rows])

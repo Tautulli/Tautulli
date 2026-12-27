@@ -33,7 +33,7 @@ from plexpy import request
 def runGit(args):
 
     if plexpy.CONFIG.GIT_PATH:
-        git_locations = ['"' + plexpy.CONFIG.GIT_PATH + '"']
+        git_locations = [plexpy.CONFIG.GIT_PATH]
     else:
         git_locations = ['git']
 
@@ -41,13 +41,14 @@ def runGit(args):
         git_locations.append('/usr/local/git/bin/git')
 
     output = err = None
+    git_args = helpers.split_args(args)
 
     for cur_git in git_locations:
-        cmd = cur_git + ' ' + args
+        cmd = [cur_git] + git_args
 
         try:
-            logger.debug('Trying to execute: "' + cmd + '" in ' + plexpy.PROG_DIR)
-            p = subprocess.Popen(helpers.split_args(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=plexpy.PROG_DIR)
+            logger.debug('Trying to execute: "' + ' '.join(cmd) + '" in ' + plexpy.PROG_DIR)
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=plexpy.PROG_DIR)
             output, err = p.communicate()
             output = output.strip().decode()
 
@@ -57,7 +58,7 @@ def runGit(args):
             continue
 
         if 'not found' in output or "not recognized as an internal or external command" in output:
-            logger.warn('Unable to find git with command ' + cmd)
+            logger.warn('Unable to find git with command: %s', cmd)
             output = None
         elif 'fatal:' in output or err:
             logger.error('Git returned bad info. Are you sure this is a git installation? %s', err or output)
@@ -160,7 +161,7 @@ def get_version_from_file():
         with open(version_file, 'r') as f:
             current_version = f.read().strip(' \n\r')
     else:
-        current_version = None
+        current_version = common.RELEASE
 
     if os.path.isfile(branch_file):
         with open(branch_file, 'r') as f:
@@ -352,7 +353,7 @@ def update():
             logger.error("Unable to retrieve new version from '%s', can't update", tar_download_url)
             return
 
-        download_name = plexpy.CONFIG.GIT_BRANCH + '-github'
+        download_name = plexpy.CONFIG.GIT_BRANCH.replace('/', '_') + '-github'
         tar_download_path = os.path.join(plexpy.DATA_DIR, download_name)
 
         # Save tar to disk
@@ -361,12 +362,15 @@ def update():
 
         # Extract the tar to update folder
         logger.info('Extracting file: ' + tar_download_path)
-        tar = tarfile.open(tar_download_path)
+        tar = None
+        shutil.rmtree(update_dir, ignore_errors=True)
         try:
+            tar = tarfile.open(tar_download_path)
             safe_extract(tar, update_dir)
-        except ValueError as e:
+        except (ValueError, tarfile.TarError, OSError, EOFError) as e:
             logger.error('Invalid update archive: %s', e)
-            tar.close()
+            if tar:
+                tar.close()
             os.remove(tar_download_path)
             return
         else:
@@ -601,11 +605,10 @@ def clean_pyc():
 
 
 def safe_extract(tar, path):
-    base_path = os.path.realpath(path)
+    if not hasattr(tarfile, 'data_filter'):
+        raise ValueError('Python 3.11.4 or later is required to extract updates. Update Python and try again.')
 
-    for member in tar.getmembers():
-        member_path = os.path.realpath(os.path.join(base_path, member.name))
-        if not helpers.is_subdir(member_path, base_path):
-            raise ValueError(f"Path traversal detected: {member.name}")
-
-    tar.extractall(path)
+    try:
+        tar.extractall(path, filter='data')
+    except tarfile.FilterError as e:
+        raise ValueError(str(e)) from e

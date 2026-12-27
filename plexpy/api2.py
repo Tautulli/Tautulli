@@ -81,7 +81,7 @@ class API2(object):
     def docs_md(self):
         """ Return the api docs formatted with markdown."""
 
-        return self._api_make_md()
+        return f"<pre>{self._api_make_md()}</pre>"
 
     def docs(self):
         """ Return the api docs as a dict where commands are keys, docstring are value."""
@@ -116,7 +116,7 @@ class API2(object):
             self._api_response_code = 400
 
         self._api_callback = kwargs.pop('callback', None)
-        self._api_apikey = kwargs.pop('apikey', cherrypy.request.headers.get('X-Api-Key', None))
+        self._api_apikey = cherrypy.request.headers.get('X-Api-Key', kwargs.pop('apikey', None))
         self._api_cmd = kwargs.pop('cmd', None)
         self._api_debug = kwargs.pop('debug', False)
         self._api_profileme = kwargs.pop('profileme', None)
@@ -244,7 +244,7 @@ class API2(object):
 
         if sort:
             logger.api_debug("Tautulli APIv2 :: Sorting log based on '%s'" % sort)
-            templog = sorted(templog, key=lambda k: k[sort])
+            templog = sorted(templog, key=lambda k: k[sort], reverse=(order == 'desc'))
 
         if end > 0 or start > 0:
             logger.api_debug("Tautulli APIv2 :: Slicing the log from %s to %s" % (start, end))
@@ -345,7 +345,7 @@ class API2(object):
         return data
 
     def backup_db(self):
-        """ Create a manual backup of the `plexpy.db` file."""
+        """ Create a manual backup of the `tautulli.db` file."""
 
         data = database.make_backup()
         self._api_result_type = 'success' if data else 'error'
@@ -381,7 +381,7 @@ class API2(object):
         return data
 
     def register_device(self, device_id='', device_name='', platform=None, version=None,
-                        friendly_name='', onesignal_id=None, push_token=None, min_version='', **kwargs):
+                        friendly_name='', push_token=None, min_version='', **kwargs):
         """ Registers the Tautulli Remote App.
 
             ```
@@ -393,7 +393,6 @@ class API2(object):
                 platform (str):           The platform of the mobile devices
                 version (str):            The version of the app
                 friendly_name (str):      A friendly name to identify the mobile device
-                onesignal_id (str):       The OneSignal id for the mobile device
                 push_token (str):         The push notification token for the mobile device
                 min_version (str):        The minimum Tautulli version supported by the mobile device, e.g. v2.5.6
 
@@ -439,19 +438,12 @@ class API2(object):
             self._api_result_type = 'error'
             return
 
-        ## TODO: Temporary for backwards compatibility, assume device_id is onesignal_id
-        # App versions that register a push token always send onesignal_id explicitly,
-        # so this only applies to older apps that predate both.
-        if device_id and onesignal_id is None and push_token is None:
-            onesignal_id = device_id
-
         result = mobile_app.add_mobile_device(device_id=device_id,
                                               device_name=device_name,
                                               device_token=self._api_apikey,
                                               platform=platform,
                                               version=version,
                                               friendly_name=friendly_name,
-                                              onesignal_id=onesignal_id,
                                               push_token=push_token)
 
         if result:
@@ -553,6 +545,8 @@ class API2(object):
             self._api_result_type = 'error'
             return
 
+        kwargs.pop('notify_action', None)
+
         logger.api_debug('Tautulli APIv2 :: Sending newsletter.')
         success = newsletter_handler.notify(newsletter_id=newsletter_id,
                                             notify_action='api',
@@ -573,59 +567,6 @@ class API2(object):
     def _api_make_md(self):
         """ Tries to make a API.md to simplify the api docs. """
 
-        head = '''## General structure
-The API endpoint is
-```
-http://IP_ADDRESS:PORT + [/HTTP_ROOT] + /api/v2?cmd=$command
-```
-
-The API key can be passed as an `X-Api-Key` header (in v2.18.0 or greater) or as an `apikey` parameter. The header is preferred for security reasons.
-```
-http://IP_ADDRESS:PORT + [/HTTP_ROOT] + /api/v2?cmd=$command
-HEADER: X-Api-Key: $apikey
-```
-Or
-```
-http://IP_ADDRESS:PORT + [/HTTP_ROOT] + /api/v2?apikey=$apikey&cmd=$command
-```
-
-Example:
-```
-http://localhost:8181/api/v2?cmd=get_metadata&rating_key=153037
-HEADER: X-Api-Key: 66198313a092496b8a725867d2223b5f
-```
-Or
-```
-http://localhost:8181/api/v2?apikey=66198313a092496b8a725867d2223b5f&cmd=get_metadata&rating_key=153037
-```
-
-Response example (default `json`)
-```
-{
-    "response": {
-        "data": [
-            {
-                "loglevel": "INFO",
-                "msg": "Signal 2 caught, saving and exiting...",
-                "thread": "MainThread",
-                "time": "22-sep-2015 01:42:56 "
-            }
-        ],
-        "message": null,
-        "result": "success"
-    }
-}
-```
-```
-General optional parameters:
-
-    out_type:   "json" or "xml"
-    callback:   "pong"
-    debug:      1
-```
-
-## API methods'''
-
         body = ''
         doc = self._api_docs(md=True)
         for k in sorted(doc):
@@ -634,8 +575,7 @@ General optional parameters:
             body += '' if not v else v + '\n'
             body += '\n\n'
 
-        result = head + '\n\n' + body
-        return '<pre>' + result + '</pre>'
+        return body
 
     def _api_responds(self, result_type='error', data=None, msg=''):
         """ Formats the result to a predefined dict so we can change it the to
@@ -655,7 +595,7 @@ General optional parameters:
             return out['response']['data']
 
         elif self._api_cmd == 'pms_image_proxy':
-            if 'return_hash' not in self._api_kwargs:
+            if not helpers.bool_true(self._api_kwargs.get('return_hash')):
                 return out['response']['data']
 
         elif self._api_cmd == 'get_geoip_lookup':
@@ -715,6 +655,7 @@ General optional parameters:
         if kwargs.get('cmd') == 'register_device':
             if kwargs.get('device_id'):
                 logger._BLACKLIST_WORDS.add(kwargs['device_id'])
+            # Old app versions still send their OneSignal id.
             if kwargs.get('onesignal_id'):
                 logger._BLACKLIST_WORDS.add(kwargs['onesignal_id'])
             if kwargs.get('push_token'):
