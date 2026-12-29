@@ -95,6 +95,24 @@ def _patch_cherrypy_cors_preflight():
     cors_cls._valid_headers = _valid_headers
 
 
+class PublicDispatcher(cherrypy.dispatch.Dispatcher):
+    """Find the handler for a path without following underscore attributes.
+
+    A handler found through a private attribute keeps the config of the path
+    in front of it, such as the login exemption of /image.
+    """
+
+    def find_handler(self, path):
+        func, vpath = super().find_handler(path)
+        segments = [segment for segment in path.split('/') if segment]
+        # The segments in vpath are arguments of the handler. The rest are
+        # attribute names, after punctuation is translated to underscores.
+        if any(segment.translate(self.translate).startswith('_')
+               for segment in segments[:len(segments) - len(vpath)]):
+            return None, []
+        return func, vpath
+
+
 def start():
     logger.info("Tautulli WebStart :: Initializing Tautulli web server...")
     web_config = {
@@ -231,6 +249,7 @@ def initialize(options):
 
     conf = {
         '/': {
+            'request.dispatch': PublicDispatcher(),
             'tools.staticdir.root': os.path.join(plexpy.PROG_DIR, 'data'),
             'tools.proxy.on': bool(options['http_proxy']),
             'tools.gzip.on': True,
