@@ -1,4 +1,5 @@
 // @ts-check
+import {readFileSync} from 'node:fs';
 
 const repo = 'https://github.com/Tautulli/Tautulli';
 const baseDomain = 'docs.tautulli.com';
@@ -12,6 +13,12 @@ const branch = process.env.WORKERS_CI_BRANCH;
 const nightly = branch === 'nightly';
 const preview = Boolean(branch) && branch !== 'master';
 
+// The newest version in the changelog.
+const [, version] = readFileSync(
+  new URL('../CHANGELOG.md', import.meta.url),
+  'utf8',
+).match(/## (v[\d.]+)/);
+
 // Sanitize branch name (e.g., "feat/my-branch" -> "feat-my-branch")
 // to match Cloudflare's preview slug and construct the Worker preview URL.
 const branchSlug = branch
@@ -24,6 +31,7 @@ const previewUrl = branchSlug
 // generate-docs.py writes these pages. Their edit links open the source file.
 const editSources = {
   'api-reference.md': 'website/docs/_api-reference.md',
+  'changelog.md': 'website/docs/_changelog.md',
   'exporter-guide.md': 'website/docs/_exporter-guide.md',
 };
 
@@ -100,7 +108,9 @@ module.exports = {
       ],
     },
     footer: {
-      copyright: `Copyright © ${new Date().getFullYear()} Tautulli. Built with Docusaurus.`,
+      copyright: `These docs cover Tautulli ${version}.<br>` +
+        `Copyright © ${new Date().getFullYear()} Tautulli.<br>` +
+        'Tautulli is not affiliated with, sponsored, or endorsed by Plex, Inc. Plex is a trademark of Plex, Inc.'
     }
   },
 };

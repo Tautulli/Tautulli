@@ -37,5 +37,6 @@ module.exports = {
       collapsed: true,
       items: ['custom-scripts', 'api-reference'],
     },
+    'changelog',
   ],
 };
