@@ -166,20 +166,19 @@ def notify(newsletter_id=None, notify_action=None, **kwargs):
                                          end_date=newsletter_agent.end_date.format('YYYY-MM-DD'),
                                          start_time=newsletter_agent.start_time,
                                          end_time=newsletter_agent.end_time,
-                                         newsletter_uuid=newsletter_agent.uuid,
-                                         email_msg_id=email_msg_id)
+                                         newsletter_uuid=newsletter_agent.uuid)
 
     # Send the notification
     success = newsletter_agent.send()
 
     if success:
-        set_notify_success(newsletter_log_id)
+        set_notify_success(newsletter_log_id, email_msg_id if newsletter_agent.email_sent else None)
         logger.info("Tautulli NewsletterHandler :: Newsletter sent for newsletter_id %s." % newsletter_id)
         return True
 
 
 def set_notify_state(newsletter, notify_action, subject, body, message, filename,
-                     start_date, end_date, start_time, end_time, newsletter_uuid, email_msg_id):
+                     start_date, end_date, start_time, end_time, newsletter_uuid):
 
     if newsletter and notify_action:
         db = database.MonitorDatabase()
@@ -197,7 +196,6 @@ def set_notify_state(newsletter, notify_action, subject, body, message, filename
                   'end_date': end_date,
                   'start_time': start_time,
                   'end_time': end_time,
-                  'email_msg_id': email_msg_id,
                   'filename': filename}
 
         return db.insert(table_name='newsletter_log', value_dict=values)
@@ -205,9 +203,9 @@ def set_notify_state(newsletter, notify_action, subject, body, message, filename
         logger.error("Tautulli NewsletterHandler :: Unable to set notify state.")
 
 
-def set_notify_success(newsletter_log_id):
+def set_notify_success(newsletter_log_id, email_msg_id=None):
     db = database.MonitorDatabase()
-    db.action("UPDATE newsletter_log SET success = 1 WHERE id = ?", [newsletter_log_id])
+    db.action("UPDATE newsletter_log SET success = 1, email_msg_id = ? WHERE id = ?", [email_msg_id, newsletter_log_id])
 
 
 def get_last_newsletter_email_msg_id(newsletter_id, notify_action):
@@ -215,7 +213,8 @@ def get_last_newsletter_email_msg_id(newsletter_id, notify_action):
 
     result = db.select_single("SELECT email_msg_id FROM newsletter_log "
                               "WHERE newsletter_id = ? AND notify_action = ? AND success = 1 "
-                              "ORDER BY timestamp DESC LIMIT 1", [newsletter_id, notify_action])
+                              "AND email_msg_id IS NOT NULL AND email_msg_id <> '' "
+                              "ORDER BY timestamp DESC, id DESC LIMIT 1", [newsletter_id, notify_action])
 
     if result:
         return result['email_msg_id']
